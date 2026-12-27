@@ -751,7 +751,7 @@ class AipyACPAgent:
     async def authenticate(self, method_id: str, **kwargs: Any) -> AuthenticateResponse:
         return AuthenticateResponse()
 
-    async def new_session(self, cwd: str, mcp_servers: Any = None) -> NewSessionResponse:
+    async def new_session(self, cwd: str, mcp_servers: Any = None, **_kwargs: Any) -> NewSessionResponse:
         self._check_ready()
         if mcp_servers:
             raise RequestError.invalid_params(
@@ -762,7 +762,7 @@ class AipyACPAgent:
         logger.info("new_session -> {} (cwd={})", state.session_id, cwd)
         return NewSessionResponse(session_id=state.session_id)
 
-    async def load_session(self, cwd: str, session_id: str, mcp_servers: Any = None) -> LoadSessionResponse:
+    async def load_session(self, cwd: str, session_id: str, mcp_servers: Any = None, **_kwargs: Any) -> LoadSessionResponse:
         self._check_ready()
         if mcp_servers:
             raise RequestError.invalid_params({"reason": "per-session MCP servers are not supported"})
