@@ -98,6 +98,14 @@ Very simple and easy to use—just input your task. Suitable for users unfamilia
 ### Python Mode (`--python`)
 Suitable for users familiar with Python, allowing both task input and Python commands. Ideal for advanced users.
 
+### ACP Mode (`aipy acp`)
+Exposes AiPy as an [Agent Client Protocol](https://agentclientprotocol.com) (ACP v1) agent over stdio, so ACP clients (such as Orca, Zed) can drive AiPy sessions natively.
+
+- `aipy acp` starts the ACP stdio server (`--log-file PATH` is optional)
+- One ACP session maps 1:1 to one aipy `Task`; repeated `session/prompt` calls keep multi-turn context
+- `session/load` resumes a persisted `task.json`; `session/cancel` stops the current turn
+- stdout carries only JSON-RPC frames; logs go to stderr and `<config-dir>/log/acp_bridge.log`
+
 ## Basic Config
 
 Create `~/.aipyapp/aipyapp.toml`:

@@ -64,6 +64,10 @@ def parse_args():
     agent_parser = subparsers.add_parser('agent', help='Agent mode - HTTP API server for n8n integration')
     agent_parser.add_argument('--port', type=int, default=8848, help="Port for agent mode HTTP server (default: 8848)")
     agent_parser.add_argument('--host', default='127.0.0.1', help="Host for agent mode HTTP server (default: 127.0.0.1)")
+
+    # acp 子命令 - ACP (Agent Client Protocol) stdio server
+    acp_parser = subparsers.add_parser('acp', help='ACP mode - Agent Client Protocol stdio server')
+    acp_parser.add_argument('--log-file', default=None, help='Log file path (default: <config-dir>/log/acp_bridge.log)')
     
     return parser.parse_args()
 
@@ -207,7 +211,22 @@ def main():
         if not args.instruction and not args.task:
             print("Error: run command requires either an instruction or --task option")
             return 1
-    
+
+    # acp 命令：stdout 只用于 ACP JSON-RPC 帧，不能用 init_settings()
+    # （缺配置时会触发 LLM 配置向导并打印到 stdout），静默构造 settings
+    if args.command == 'acp':
+        from pathlib import Path
+
+        settings = {
+            'config_dir': Path(args.config_dir).expanduser(),
+            'acp_log_file': Path(args.log_file).expanduser() if args.log_file else None,
+            'gui': False,
+            'debug': args.debug,
+        }
+        from .cli.cli_acp import main as aipy_main
+        aipy_main(settings)
+        return
+
     # 处理其他命令
     conf = ConfigManager(args.config_dir)
     settings = init_settings(conf, args)

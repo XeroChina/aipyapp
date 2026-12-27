@@ -88,6 +88,14 @@ Python use - AIPython (Quit with 'exit()')
 
 ```
 
+### ACP 模式（`aipy acp`）
+以 [Agent Client Protocol](https://agentclientprotocol.com)（ACP v1）stdio 服务端方式暴露 AiPy，让 Orca、Zed 等 ACP 客户端可以原生驱动 AiPy 会话。
+
+- `aipy acp` 启动 ACP stdio 服务端（可选 `--log-file PATH` 指定日志文件）
+- 一个 ACP session 对应一个 aipy `Task`，重复 `session/prompt` 保持多轮上下文
+- `session/load` 可从持久化的 `task.json` 恢复会话；`session/cancel` 停止当前轮
+- stdout 只输出 JSON-RPC 帧，日志写入 stderr 与 `<config-dir>/log/acp_bridge.log`
+
 ## Thanks
 - 黑哥: 产品经理/资深用户/首席测试官
 - Sonnet 3.7: 生成了第一版的代码，几乎无需修改就能使用。
