@@ -18,6 +18,13 @@ Design
   tool call start/progress).
 * ``session/load`` restores a persisted ``task.json`` and replays the stored
   conversation as ``user_message_chunk`` / ``agent_message_chunk`` updates.
+  aipy itself only writes ``task.json`` after a whole step finishes, so the
+  bridge additionally persists the task state incrementally (on every
+  response / code execution) to keep sessions recoverable after a crash or
+  a client-forced agent restart.  If no state exists for a requested
+  session, the bridge recreates an empty task under the same session id
+  instead of tearing the client conversation down (set
+  ``AIPY_ACP_LOAD_STRICT=1`` for spec-strict ``resource_not_found``).
 * Turns are serialised through one global asyncio lock because aipy's
   ``Task.run`` calls ``os.chdir`` and manipulates process-wide state.
 * stdout is reserved for the ACP protocol: everything else (aipy prints,
@@ -29,7 +36,9 @@ Usage
 
 Environment
 -----------
-    AIPY_ACP_STUB=1   use the deterministic stub backend (for tests only)
+    AIPY_ACP_STUB=1          use the deterministic stub backend (for tests only)
+    AIPY_ACP_LOAD_STRICT=1   make session/load fail with resource_not_found when
+                             no persisted state exists (default: recreate session)
 """
 
 from __future__ import annotations
@@ -275,6 +284,16 @@ def _aipy_display_plugin_class() -> type:
             except RuntimeError:
                 pass  # loop closed during shutdown
 
+        def _persist(self) -> None:
+            """Incremental task.json checkpoint (crash-safe session recovery)."""
+            sid = self.session_id
+            if not sid:
+                return
+            state = _SESSIONS.get(sid)
+            task = getattr(state, "task", None) if state is not None else None
+            if task is not None:
+                _persist_task(task)
+
         # -- aipy TypedEvent handlers -------------------------------------
         def on_request_started(self, event: Any) -> None:
             self._streamed_in_round = False
@@ -293,15 +312,18 @@ def _aipy_display_plugin_class() -> type:
                 self._emit(update_agent_message_text(text))
 
         def on_response_completed(self, event: Any) -> None:
-            if self._streamed_in_round:
-                return
-            msg = getattr(event, "msg", None)
-            content = getattr(msg, "content", None) if msg is not None else None
-            if not content:
-                return
-            text = content if isinstance(content, str) else str(content)
-            if text.strip():
-                self._emit(update_agent_message_text(text))
+            try:
+                if self._streamed_in_round:
+                    return
+                msg = getattr(event, "msg", None)
+                content = getattr(msg, "content", None) if msg is not None else None
+                if not content:
+                    return
+                text = content if isinstance(content, str) else str(content)
+                if text.strip():
+                    self._emit(update_agent_message_text(text))
+            finally:
+                self._persist()
 
         def on_exec_started(self, event: Any) -> None:
             block = getattr(event, "block", None)
@@ -333,6 +355,7 @@ def _aipy_display_plugin_class() -> type:
                 )
             )
             self._active_tool_id = None
+            self._persist()
 
         def on_tool_call_started(self, event: Any) -> None:
             tool_call = getattr(event, "tool_call", None)
@@ -371,6 +394,7 @@ def _aipy_display_plugin_class() -> type:
                 )
             )
             self._active_tool_id = None
+            self._persist()
 
         def on_exception(self, event: Any) -> None:
             msg = getattr(event, "msg", None) or "aipy exception"
@@ -391,6 +415,39 @@ _LOOP: Optional[asyncio.AbstractEventLoop] = None
 
 def _get_loop() -> Optional[asyncio.AbstractEventLoop]:
     return _LOOP
+
+
+def _load_strict() -> bool:
+    """Spec-strict session/load: raise resource_not_found for unknown sessions."""
+    return os.environ.get("AIPY_ACP_LOAD_STRICT", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _persist_task(task: Any, target: Optional[Path] = None) -> bool:
+    """Atomically write ``task.json`` for an aipy Task.
+
+    aipy only calls ``Task._auto_save()`` after ``Task.run()`` returns, so a
+    bridge process that is killed mid-turn (LLM stalled, client restart,
+    crash) leaves the session directory without any state, and a following
+    ``session/load`` fails with "session not found".  Writing the same
+    payload incrementally + atomically makes the session reloadable.
+    """
+    data = getattr(task, "data", None)
+    cwd = getattr(task, "cwd", None)
+    if data is None or cwd is None or not hasattr(data, "model_dump_json"):
+        return False
+    cwd_path = Path(cwd)
+    try:
+        cwd_path.mkdir(parents=True, exist_ok=True)
+        path = Path(target) if target else cwd_path / "task.json"
+        payload = data.model_dump_json(indent=2, exclude_none=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        with open(tmp, "w", encoding="utf-8", newline="") as fh:
+            fh.write(payload)
+        os.replace(tmp, path)
+        return True
+    except Exception as exc:  # never let persistence break an ACP turn
+        logger.warning("task.json save failed: {}: {}", type(exc).__name__, exc)
+        return False
 
 
 # --------------------------------------------------------------------------
@@ -455,16 +512,28 @@ class AipyBackend:
             base = (Path.cwd() / base).resolve()
         return base
 
-    def create_task(self, cwd: Optional[str]) -> Any:
+    def create_task(self, cwd: Optional[str], session_id: Optional[str] = None) -> Any:
         base = self._resolve_base(cwd)
         with self._create_lock:
             prev = self.tm.cwd
             try:
                 self.tm.cwd = base / "work"
-                task = self.tm.new_task()
+                if session_id:
+                    # Rebuild a Task for an existing session id (used when the
+                    # persisted state is missing): task.cwd becomes
+                    # <cwd>/work/<session_id>, reusing any leftover work files.
+                    from aipyapp.aipy.task import Task, TaskData
+
+                    task = Task(self.tm, TaskData(id=session_id))
+                    self.tm.tasks.append(task)
+                else:
+                    task = self.tm.new_task()
             finally:
                 self.tm.cwd = prev
         task.display.session_id = task.task_id
+        # Persist immediately so the session is loadable even if this process
+        # dies before the first turn completes.
+        _persist_task(task)
         return task
 
     def find_task_file(self, cwd: Optional[str], session_id: str) -> Optional[Path]:
@@ -539,7 +608,11 @@ class AipyBackend:
                 except OSError:
                     pass
 
-        await asyncio.to_thread(_work)
+        try:
+            await asyncio.to_thread(_work)
+        finally:
+            # Persist whatever progress exists even if the turn raised/was cancelled.
+            _persist_task(task)
 
 
 class StubTask:
@@ -593,9 +666,9 @@ class StubTask:
 class StubBackend:
     """Fake backend for tests: no aipyapp import needed, deterministic streaming."""
 
-    def create_task(self, cwd: Optional[str]) -> Any:
+    def create_task(self, cwd: Optional[str], session_id: Optional[str] = None) -> Any:
         base = Path(cwd or os.getcwd())
-        sid = uuid.uuid4().hex
+        sid = session_id or uuid.uuid4().hex
         task = StubTask(sid, base)
         return task
 
@@ -770,7 +843,32 @@ class AipyACPAgent:
             return LoadSessionResponse()
         task = self.backend.load_task(cwd, session_id)
         if task is None:
-            raise RequestError.resource_not_found(f"session not found: {session_id}")
+            if _load_strict():
+                logger.warning("load_session: session {} not found under {} (strict mode)", session_id, cwd)
+                raise RequestError.resource_not_found(f"session not found: {session_id}")
+            # ACP session/load has no "start fresh" signal, so failing hard would
+            # leave the client conversation permanently unusable (e.g. the agent
+            # process was restarted mid-turn and task.json was never written).
+            # Recreate an empty task bound to the same session id instead.
+            logger.warning(
+                "load_session: session {} has no persisted task.json under {}; "
+                "recreating an empty task under the same session id (previous context is unrecoverable)",
+                session_id,
+                cwd,
+            )
+            task = self.backend.create_task(cwd, session_id=session_id)
+            state = self._register(task, cwd, session_id=session_id)
+            note = (
+                "⚠️ 未找到该会话上次保存的状态（通常是上一轮执行被中断或客户端重启了 Agent 进程，"
+                "aipy 只在整轮结束后才写 task.json）。已按原会话 ID 新建 aipy 任务并沿用原工作目录，"
+                "目录中的文件仍保留，但之前的对话上下文无法恢复，请重新说明需求。"
+            )
+            if self._conn is not None:
+                try:
+                    await self._conn.session_update(state.session_id, update_agent_message_text(note))
+                except Exception:
+                    logger.exception("recovery notice failed")
+            return LoadSessionResponse()
         state = self._register(task, cwd, session_id=session_id)
         # Replay stored history as session/update notifications (ACP session/load semantics).
         for role, text in self.backend.history_messages(task):
