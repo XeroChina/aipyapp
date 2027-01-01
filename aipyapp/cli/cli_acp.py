@@ -485,6 +485,27 @@ def _get_loop() -> Optional[asyncio.AbstractEventLoop]:
     return _LOOP
 
 
+def _emit_block_timeout(name: str, elapsed: float, dump: Path) -> None:
+    """Surface a stuck Python block to the active ACP session."""
+    text = (
+        f"\n\n⏱ Python 代码块 `{name}` 执行超过 {elapsed:.0f}s 仍未结束，"
+        f"疑似底层 DLL / 系统 I/O 阻塞。所有线程栈已转储到 `{dump}`。"
+        f"`session/cancel` 无法打断 C 层阻塞，请结束 aipy bridge 进程后重启 AionUI；"
+        f"任务状态已自动保存，重启后会恢复会话。\n"
+    )
+    update = update_agent_message_text(text)
+    states = list(_SESSIONS.values())
+    active = [s for s in states if getattr(s, "worker_thread_id", None) is not None]
+    for state in active or states:
+        loop = getattr(state, "_loop", None) or _get_loop()
+        if loop is None:
+            continue
+        try:
+            loop.call_soon_threadsafe(state.queue.put_nowait, update)
+        except RuntimeError:
+            pass
+
+
 def _load_strict() -> bool:
     """Spec-strict session/load: raise resource_not_found for unknown sessions."""
     return os.environ.get("AIPY_ACP_LOAD_STRICT", "").strip().lower() in ("1", "true", "yes", "on")
@@ -603,6 +624,11 @@ class AipyBackend:
 
     def __init__(self, config_dir: Optional[str] = None) -> None:
         from aipyapp.aipy import TaskManager
+        from aipyapp.cli.block_watchdog import (
+            BlockWatchdog,
+            get_block_timeout,
+            patch_python_executor,
+        )
         from aipyapp.display import DisplayManager
         from rich.console import Console
 
@@ -620,6 +646,21 @@ class AipyBackend:
         self.display_manager.set_style("acp_bridge")
         self._create_lock = threading.Lock()
         _patch_aipy_runtime_for_acp()
+
+        # Python blocks run via exec() inside this process with no timeout.
+        # Watchdog dumps all thread stacks and alerts ACP instead of hanging
+        # silently if a C-extension / OS load stalls the worker thread.
+        timeout = get_block_timeout()
+        self.watchdog: Optional[BlockWatchdog] = None
+        if timeout > 0:
+            cfg = Path(settings.config_dir)
+            dump_path = cfg / "log" / "block_timeout.txt"
+            self.watchdog = BlockWatchdog(
+                timeout=timeout, dump_path=dump_path, on_timeout=_emit_block_timeout
+            )
+            self.watchdog.start()
+            patch_python_executor(self.watchdog)
+            logger.info("python block watchdog armed: {}s -> {}", timeout, dump_path)
 
     @staticmethod
     def _build_settings(config_dir: Optional[str] = None) -> Any:
@@ -942,6 +983,9 @@ class AipyACPAgent:
                     pass
 
     async def _teardown(self) -> None:
+        wd = getattr(getattr(self, "backend", None), "watchdog", None)
+        if wd is not None:
+            wd.close()
         for state in list(self.sessions.values()):
             if state.pump is not None and not state.pump.done():
                 state.pump.cancel()
