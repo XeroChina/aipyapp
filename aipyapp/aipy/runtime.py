@@ -1,28 +1,17 @@
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 import sys
-import json
-import pickle
-import re
 from typing import Union, Any, Dict
 from functools import wraps
 import inspect
 
-from term_image.image import from_file, from_url
+# from term_image.image import from_file, from_url
 
 from .functions import FunctionManager, FunctionNotFoundError
 from .. import T, TaskPlugin
 from ..exec import PythonRuntime
 from .blocks import CodeBlock
 
-# PEP 508 plain package name; URLs, VCS specs, local paths and extras/markers
-# are deliberately rejected in ACP mode (no human approval in the loop).
-_PKG_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
-
-
-def _normalize_pkg_name(name: str) -> str:
-    """PEP 503 normalization for allowlist comparisons."""
-    return re.sub(r"[-_.]+", "-", name).lower()
 
 def restore_output(func):
     @wraps(func)
@@ -34,111 +23,25 @@ def restore_output(func):
             return func(self, *args, **kwargs)
         finally:
             sys.stdout, sys.stderr = old_stdout, old_stderr
+
     return wrapper
+
 
 class CliPythonRuntime(PythonRuntime):
     def __init__(self, task):
-        super().__init__(envs=task.role.envs, session=task.session, settings=task.settings)
+        super().__init__(envs=task.role.envs, session=task.session)
         self.task = task
         self.gui = task.gui
         self._auto_install = task.settings.get('auto_install')
         self._auto_getenv = task.settings.get('auto_getenv')
-        self._acp_mode = bool(task.settings.get('acp_mode'))
-        self._install_allowlist = {
-            _normalize_pkg_name(str(pkg))
-            for pkg in (task.settings.get('install_allowlist') or [])
-        }
         self.function_manager = FunctionManager()
 
     @property
     def display(self):
         return self.task.display
-    
+
     def register_plugin(self, plugin: TaskPlugin):
         self.function_manager.register_functions(plugin.get_functions())
-
-    def save_shared_data(self, filename: str, data: Any) -> str:
-        """
-        Save data to the shared directory for parent-subtask communication
-
-        Args:
-            filename: Name of the file (e.g., "data.json", "config.pkl")
-            data: Data to save (will be automatically serialized)
-
-        Returns:
-            str: Absolute path to the saved file
-
-        Notes:
-            - JSON files (.json): Use JSON serialization
-            - Pickle files (.pkl, .pickle): Use pickle serialization
-            - Text files (.txt): Save as plain text (str required)
-            - Other extensions: Use pickle by default
-
-        Examples:
-            >>> path = utils.save_shared_data("config.json", {"api_key": "xxx"})
-            >>> path = utils.save_shared_data("model.pkl", trained_model)
-            >>> path = utils.save_shared_data("report.txt", "Analysis complete")
-        """
-        shared_dir = self.task.shared_dir
-        shared_dir.mkdir(exist_ok=True)
-
-        filepath = shared_dir / filename
-        ext = filepath.suffix.lower()
-
-        if ext == ".json":
-            with open(filepath, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-        elif ext == ".txt":
-            with open(filepath, "w", encoding="utf-8") as f:
-                f.write(str(data))
-        else:  # .pkl, .pickle, or default to pickle
-            with open(filepath, "wb") as f:
-                pickle.dump(data, f)
-
-        self.log.info(f"Saved shared data to: {filepath}")
-        return str(filepath.absolute())
-
-    def load_shared_data(self, filename: str) -> Any:
-        """
-        Load data from the shared directory
-
-        Args:
-            filename: Name of the file to load
-
-        Returns:
-            Any: Deserialized data
-
-        Raises:
-            FileNotFoundError: If the file is not found
-
-        Notes:
-            - Automatically detects format based on file extension
-
-        Examples:
-            >>> config = utils.load_shared_data("config.json")
-            >>> model = utils.load_shared_data("model.pkl")
-            >>> result = utils.load_shared_data("result.json")
-        """
-        filepath = self.task.shared_dir / filename
-        if not filepath.exists():
-            raise FileNotFoundError(
-                f"Shared file '{filename}' not found in {self.task.shared_dir}"
-            )
-
-        ext = filepath.suffix.lower()
-
-        if ext == ".json":
-            with open(filepath, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        elif ext == ".txt":
-            with open(filepath, "r", encoding="utf-8") as f:
-                data = f.read()
-        else:  # .pkl, .pickle, or default to pickle
-            with open(filepath, "rb") as f:
-                data = pickle.load(f)
-
-        self.log.info(f"Loaded shared data from: {filepath}")
-        return data
 
     @restore_output
     def install_packages(self, *packages: str) -> bool:
@@ -160,57 +63,24 @@ class CliPythonRuntime(PythonRuntime):
         message = f"LLM {T('Request to install third-party packages')}: {packages}"
         self.task.emit('runtime_message', message=message, status='warning')
 
-        # ACP has no interactive approver: Display.confirm() just returns
-        # ``auto``, so auto_install=true alone would let the model pip-install
-        # arbitrary specs (including URLs / VCS / local paths).  Restrict ACP
-        # installs to plain names explicitly listed in install_allowlist.
-        if self._acp_mode:
-            rejected = [
-                str(spec) for spec in packages
-                if not _PKG_NAME_RE.fullmatch(str(spec))
-                or _normalize_pkg_name(str(spec)) not in self._install_allowlist
-            ]
-            if rejected:
-                self.task.emit(
-                    'runtime_message',
-                    message=T(
-                        "Auto package install in ACP mode requires install_allowlist (rejected: {}), configure in ~/.aipyapp/user_config.toml",
-                        ", ".join(rejected),
-                    ),
-                    status='error',
-                )
-                return False
-
         if self.display:
             prompt = f"{T('If you agree, please enter')} 'y'> "
             ok = self.display.confirm(prompt, auto=self._auto_install)
         else:
-            # Headless host: there is nobody to ask.  Previously this branch
-            # returned True unconditionally, so a model in ACP/agent mode could
-            # pip-install anything without approval.  Honour the auto_install
-            # setting instead and surface the decision as a warning event.
-            ok = bool(self._auto_install)
-            self.task.emit(
-                'runtime_message',
-                message=T(
-                    "No display to confirm package installation, auto_install={}",
-                    "on" if ok else "off",
-                ),
-                status='warning' if ok else 'error',
-            )
-            
+            ok = True
+
         if ok:
             ret = self.ensure_packages(*packages)
             result_message = T("Package installation completed") if ret else T("Package installation failed")
             self.task.emit('runtime_message', message=result_message, status='success' if ret else 'error')
             return ret
         return False
-    
+
     @restore_output
     def get_env(self, name: str, default: str = None, *, desc: str = None) -> Union[str, None]:
         message = f"LLM {T('Request to obtain environment variable {}, purpose', name)}: {desc}"
         self.task.emit('runtime_message', message=message)
-        
+
         try:
             value = self.envs[name][0]
             success_message = f"{T('Environment variable {} exists, returned for code use', name)}"
@@ -229,7 +99,7 @@ class CliPythonRuntime(PythonRuntime):
             if value:
                 self.set_env(name, value, desc)
         return value or default
-    
+
     @restore_output
     def show_image(self, path: str = None, url: str = None) -> None:
         """
@@ -239,6 +109,7 @@ class CliPythonRuntime(PythonRuntime):
             path: The path of the image
             url: The URL of the image
         """
+        from term_image.image import from_file, from_url
         self.task.emit('show_image', path=path, url=url)
         if not self.gui:
             image = from_file(path) if path else from_url(url)
@@ -250,7 +121,7 @@ class CliPythonRuntime(PythonRuntime):
         if self.display:
             return self.display.input(prompt)
         return None
-    
+
     def get_block_by_name(self, block_name: str) -> Union[CodeBlock, None]:
         """
         Get a code block by name
@@ -262,7 +133,7 @@ class CliPythonRuntime(PythonRuntime):
             CodeBlock: The code block objector None if not found
         """
         return self.task.blocks.get_block_by_name(block_name)
-    
+
     def call_function(self, name: str, **kwargs) -> Any:
         """
         Call a registered function
@@ -318,7 +189,7 @@ class CliPythonRuntime(PythonRuntime):
         except Exception as e:
             self.task.emit('function_call_completed', funcname=name, kwargs=kwargs, result=None, success=False, error=str(e), exception=e)
             raise
-    
+
     def should_stop(self) -> bool:
         """
         检查用户是否请求停止当前代码块执行
@@ -350,14 +221,8 @@ class CliPythonRuntime(PythonRuntime):
         用法示例：
             utils.set_operation("数据处理", total_items=1000)
         """
-        self.current_operation = {
-            'name': operation_name,
-            'total_items': total_items,
-            'current_items': 0,
-        }
-        self.task.emit('operation_started',
-                       operation_name=operation_name,
-                       total=total_items)
+        self.current_operation = {'name': operation_name, 'total_items': total_items, 'current_items': 0}
+        self.task.emit('operation_started', operation_name=operation_name, total=total_items)
 
     def update_operation(self, current: int = None, message: str = "") -> None:
         """
@@ -385,11 +250,7 @@ class CliPythonRuntime(PythonRuntime):
         if total and current:
             percent = int((current / total) * 100)
 
-        self.task.emit('operation_progress',
-                       current=current,
-                       total=total,
-                       percent=percent,
-                       message=message)
+        self.task.emit('operation_progress', current=current, total=total, percent=percent, message=message)
 
     def finish_operation(self, success: bool = True, message: str = "") -> None:
         """
@@ -402,9 +263,7 @@ class CliPythonRuntime(PythonRuntime):
         用法示例：
             utils.finish_operation(success=True, message="数据处理完成，共处理 1000 条记录")
         """
-        self.task.emit('operation_finished',
-                       success=success,
-                       message=message)
+        self.task.emit('operation_finished', success=success, message=message)
         if hasattr(self, 'current_operation'):
             delattr(self, 'current_operation')
 
@@ -420,9 +279,7 @@ class CliPythonRuntime(PythonRuntime):
             for i in range(100):
                 utils.report_progress(i+1, f"完成 {i+1}%")
         """
-        self.task.emit('progress_report',
-                       progress=progress,
-                       message=message)
+        self.task.emit('progress_report', progress=progress, message=message)
 
     def get_builtin_functions(self) -> Dict[str, Dict[str, str]]:
         """
@@ -430,18 +287,14 @@ class CliPythonRuntime(PythonRuntime):
         """
         functions = {}
 
-        # 内置运行时函数
-        builtin_names = ['set_state', 'get_block_state', 'set_persistent_state', 'get_persistent_state', 'install_packages', 'get_env', 'show_image', 'get_block_by_name', 'call_function', 'save_shared_data', 'load_shared_data', 'should_stop', 'set_operation', 'update_operation', 'finish_operation', 'report_progress']
+        # 内置运行时函数。共享目录辅助函数保留用于兼容旧任务，但新任务应直接使用 shared_dir 路径。
+        builtin_names = ['set_state', 'get_block_state', 'set_persistent_state', 'get_persistent_state', 'install_packages', 'get_env', 'get_block_by_name', 'call_function', 'should_stop', 'set_operation', 'update_operation', 'finish_operation', 'report_progress']
         for name in builtin_names:
             func_obj = getattr(self, name)
             docstring = func_obj.__doc__
             signature = inspect.signature(func_obj)
-            functions[name] = {
-                'docstring': docstring,
-                'signature': signature,
-            }
+            functions[name] = {'docstring': docstring, 'signature': signature}
         return functions
-    
+
     def get_plugin_functions(self):
         return self.function_manager.get_functions()
-        

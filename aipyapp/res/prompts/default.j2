@@ -4,9 +4,7 @@
 
 {% include "output.j2" %}
 
-{% if features.has('exec_code') %}
 {% include "tools.j2" %}
-{% endif %}
 
 {% include "workflow.j2" %}
 
@@ -18,5 +16,33 @@
 <agents_md>
 {{ agents_md }}
 </agents_md>
+{% endif %}
+
+{% if available_skills_prompt %}
+<skills>
+<available_skills>
+{{ available_skills_prompt }}
+</available_skills>
+
+<skills_usage_rules>
+- If a required capability matches a skill listed in `<available_skills>`, you MUST call the `Skill` tool first.
+- Do NOT read `SKILL.md` files directly with the `Read` tool when that skill is listed in `<available_skills>`.
+- Use `Read` for `SKILL.md` only as fallback when `Skill` is unavailable or returns an error.
+</skills_usage_rules>
+</skills>
+{% endif %}
+
+{% if available_roles_prompt %}
+<available_roles>
+{{ available_roles_prompt }}
+</available_roles>
+{% endif %}
+
+{# Keep memory last: it changes between sessions, so anything stable stays in
+   the cached prefix and only this tail is re-prefilled. #}
+{% if memory_block %}
+<persistent_memory>
+{{ memory_block }}
+</persistent_memory>
 {% endif %}
 </system_prompt>

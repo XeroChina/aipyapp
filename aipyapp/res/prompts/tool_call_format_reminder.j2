@@ -1,0 +1,19 @@
+{% if features.has('aipy_call') %}
+<tool_call_format_reminder>
+Tool calls MUST use the HTML comment format:
+
+  <!-- ToolCall: {"id": "unique_id", "name": "ToolName", "input": {...}} -->
+
+Examples:
+  <!-- ToolCall: {"id": "1", "name": "Finish", "input": {"status": "success"}} -->
+  <!-- ToolCall: {"id": "2", "name": "Exec", "input": {"name": "fetch_data"}} -->
+  (runs the code block defined earlier by `<!-- Block-Start: {"name": "fetch_data", ...} -->`)
+
+{% if tool_names %}
+Available tools (names are case-sensitive): {% for name in tool_names %}`{{ name }}`{% if not loop.last %}, {% endif %}{% endfor %}
+
+
+{% endif %}
+Do NOT use <ToolCall>, <tool_call>, <function_call>, XML/HTML tags, or any other format.
+</tool_call_format_reminder>
+{% endif %}

@@ -15,13 +15,15 @@ from pygments.lexers.python import PythonLexer
 from ..aipy import TaskManager
 from .. import T, __version__
 
+
 class PythonCompleter(WordCompleter):
     def __init__(self, ai):
         names = ['exit()']
         names += [name for name in dir(builtins)]
         names += [f"ai.{attr}" for attr in dir(ai) if not attr.startswith('_')]
         super().__init__(names, ignore_case=True)
-    
+
+
 def main(settings):
     console = Console(record=True)
     console.print(f"[bold cyan]🚀 Python use - AIPython ({__version__}) [[green]https://aipy.app[/green]]")
@@ -32,18 +34,15 @@ def main(settings):
         console.print_exception(e)
         return
 
-    update = ai.get_update(True)
-    if update and update.get('has_update'):
-        console.print(f"[bold red]🔔 号外❗ {T('Update available')}: {update.get('latest_version')}")
-
     if not ai.client_manager:
         console.print(f"[bold red]{T('No available LLM, please check the configuration file')}")
         return
-    
+
     names = ai.client_manager.names
     console.print(f"{T('Please use ai(task) to enter the task to be processed by AI (enter ai.use(llm) to switch to the following LLM:')}", style="green")
     console.print(f"[cyan]{T('Default')}: [green]{names['default']}，[cyan]{T('Enabled')}: [yellow]{' '.join(names['enabled'])}")
 
+    settings['interactive'] = True
     interp = code.InteractiveConsole({'ai': ai})
 
     completer = PythonCompleter(ai)

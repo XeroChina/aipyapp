@@ -5,10 +5,9 @@ Provides intelligent context compression for tasks using LLM-generated summaries
 """
 
 import argparse
-from typing import List, Dict, Any, Optional
+from typing import Any, Dict, List
 from rich.console import Console
 from rich.table import Table
-from rich.panel import Panel
 import time
 
 from aipyapp import T
@@ -44,7 +43,7 @@ class CompactCommand(ParserCommand):
         subparsers = parser.add_subparsers(dest='subcommand', help=T('Available subcommands'))
 
         # Show subcommand
-        show_parser = subparsers.add_parser('show', help=T('Show current context statistics'))
+        subparsers.add_parser('show', help=T('Show current context statistics'))
 
     def get_arg_values(self, arg_name: str, subcommand=None, partial=None) -> List[str]:
         """Get tab completion values for arguments"""
@@ -82,25 +81,19 @@ class CompactCommand(ParserCommand):
         """Execute context compression using Task's compress_context method"""
         try:
             # Show current statistics
-            stats_before = task.context_manager.get_stats()
             self._display_context_stats(task, "Context Statistics - Before Compression")
 
-            # Check if compression would be beneficial
-            if (stats_before['message_count'] < 10 and
-                stats_before['total_tokens'] < 5000 and
-                not args.force):
-                self.console.print("[yellow]ℹ️  Context is relatively small, compression may not be necessary[/yellow]")
-                self.console.print("Use --force to compress anyway")
-                return True
-
             # Prepare for compression
-            self.console.print(f"\n[bold]🚀 Starting Context Compression[/bold]")
+            self.console.print("\n[bold]🚀 Starting Context Compression[/bold]")
 
             client_name = args.client or "current task client"
             self.console.print(f"Using LLM: [cyan]{client_name}[/cyan]")
 
             # Call Task's compress_context method
-            result = task.compress_context(client_name=args.client)
+            result = task.compress_context(
+                client_name=args.client,
+                force=args.force,
+            )
 
             # Handle result
             if not result['success']:
@@ -207,7 +200,7 @@ class CompactCommand(ParserCommand):
         self.console.print(table)
 
         # Show compression summary
-        self.console.print(f"\n[bold]📊 Compression Summary:[/bold]")
+        self.console.print("\n[bold]📊 Compression Summary:[/bold]")
         self.console.print(f"  • Messages reduced: [yellow]{messages_saved:,}[/yellow]")
         self.console.print(f"  • Tokens saved: [yellow]{tokens_saved:,}[/yellow] ({compression_ratio:.1%} reduction)")
         self.console.print(f"  • Summary size: [green]{summary_tokens:,} tokens[/green]")

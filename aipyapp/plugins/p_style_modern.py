@@ -15,6 +15,7 @@ from rich.markdown import Markdown
 from aipyapp.display import RichDisplayPlugin
 from live_display import LiveDisplay
 from aipyapp import T
+from aipyapp.aipy.tools import ToolName
 
 def restore_output(func):
     @wraps(func)
@@ -86,11 +87,11 @@ class DisplayModern(RichDisplayPlugin):
         
     def on_stream(self, event):
         """LLM 流式响应事件处理"""
-        lines = event.typed_event.lines
+        chunk = event.typed_event.chunk
         reason = event.typed_event.reason
         
         if self.live_display:
-            self.live_display.update_display(lines, reason=reason)
+            self.live_display.update_display(chunk, reason=reason)
         
     def on_response_completed(self, event):
         """LLM 响应完成事件处理"""
@@ -154,7 +155,7 @@ class DisplayModern(RichDisplayPlugin):
         
         if response.tool_calls:
             tool_count = len(response.tool_calls)
-            subtask_count = sum(1 for tool_call in response.tool_calls if tool_call.name == tool_call.name.SUBTASK)
+            subtask_count = sum(1 for tool_call in response.tool_calls if tool_call.name == ToolName.SUBTASK)
             if subtask_count > 0:
                 self.console.print(f"🔧 {T('Found {} tool calls ({} SubTasks)').format(tool_count, subtask_count)}", style="dim blue")
             else:
@@ -246,8 +247,12 @@ class DisplayModern(RichDisplayPlugin):
     def on_tool_call_started(self, event):
         """工具调用开始事件处理"""
         tool_call = event.typed_event.tool_call
+        if tool_call.tool_name == 'Finish':
+            return
         title = Text(f"🔧 工具调用: {tool_call.tool_name}", style="bold blue")
-        args = tool_call.arguments.model_dump_json()
+        args = json.dumps(
+            self._args_to_dict(tool_call.arguments), ensure_ascii=False, default=str
+        )
         content = Syntax(args, 'json', line_numbers=False, word_wrap=True)
         panel = Panel(content, title=title, border_style="blue")
         self.console.print(panel)
@@ -255,12 +260,30 @@ class DisplayModern(RichDisplayPlugin):
     def on_tool_call_completed(self, event):
         """工具调用结果事件处理"""
         result = event.typed_event.result
-
+        if result.tool_name == 'Finish':
+            return
         # 显示工具调用结果
         title = Text(f"🔧 工具结果: {result.tool_name}", style="bold green")
         content = Syntax(result.result.model_dump_json(indent=2, exclude_none=True), 'json', line_numbers=False, word_wrap=True)
         panel = Panel(content, title=title, border_style="green")
         self.console.print(panel)
+
+    def on_final_response_submitted(self, event):
+        """提交最终回复事件处理"""
+        status = getattr(event.typed_event, 'status', 'success')
+        deliverables = getattr(event.typed_event, 'deliverables', None)
+
+        if status == 'success':
+            self.console.print(Text(f"✅ {T('Task completed')}", style="bold green"))
+        else:
+            self.console.print(Text(f"❌ {T('Task failed')}", style="bold red"))
+
+        if deliverables:
+            from rich.tree import Tree
+            tree = Tree(f"📦 [bold cyan]{T('Deliverables')}[/bold cyan]")
+            for file_path in deliverables:
+                tree.add(f"📄 {file_path}")
+            self.console.print(tree)
         
     def on_step_completed(self, event):
         """步骤结束事件处理"""
@@ -284,14 +307,6 @@ class DisplayModern(RichDisplayPlugin):
             self.console.print()
             self._parse_and_display_content(response, "Final Response")
             
-    def on_step_cleanup_completed(self, event):
-        """Step清理完成事件处理"""
-        cleaned_messages = event.typed_event.cleaned_messages
-        title = Text("🧹 上下文清理完成", style="bold cyan")
-        content = Text(f"已清理 {cleaned_messages} 条错误消息，上下文已优化", style="cyan")
-        panel = Panel(content, title=title, border_style="cyan", padding=(0, 1))
-        self.console.print(panel)
-
     def on_task_completed(self, event):
         """任务结束事件处理"""
         path = event.typed_event.path or ''
@@ -347,7 +362,27 @@ class DisplayModern(RichDisplayPlugin):
                 self.console.print(message, style="yellow")
             else:
                 self.console.print(message, style="dim white")
-            
+
+    def on_context_compaction_started(self, event):
+        """上下文压缩开始事件处理"""
+        self.console.print(T("Compacting context..."), style="dim white")
+
+    def on_context_compaction_completed(self, event):
+        """上下文压缩结束事件处理"""
+        data = event.typed_event
+        if not data.success:
+            self.console.print(T("Context compaction failed: {}").format(data.error), style="red")
+        elif not data.changed:
+            self.console.print(T("Context compaction skipped: nothing to summarize"), style="dim white")
+        else:
+            self.console.print(
+                T("Context compacted: {}→{} messages, {}→{} tokens, saved {} tokens").format(
+                    data.messages_before, data.messages_after,
+                    data.tokens_before, data.tokens_after, data.tokens_saved,
+                ),
+                style="dim white",
+            )
+
     def on_runtime_input(self, event):
         """Runtime输入事件处理"""
         # 输入事件通常不需要特殊处理，因为input_prompt已经处理了
@@ -639,4 +674,4 @@ class DisplayModern(RichDisplayPlugin):
         text = f"📊 {T('Progress')}: {progress}"
         if message:
             text += f" - {message}"
-        self.console.print(text, style="cyan") 
+        self.console.print(text, style="cyan")

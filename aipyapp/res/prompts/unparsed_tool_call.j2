@@ -1,0 +1,9 @@
+{# 回复中有非 aipy 格式的工具调用标记、但未能解析时的说明
+参数:
+- unparsed_tool_call: 残留标记开头的片段
+#}
+Your last response contains tool-call markup that could NOT be parsed, so NO tool was called:
+<unparsed_tool_call>
+{{ unparsed_tool_call }}
+</unparsed_tool_call>
+The call is incomplete (e.g. the `<function=ToolName>` opening that names the tool is missing, or the call is not closed). Do not use `<tool_call>` / `<function=...>` / `<parameter=...>` markup; resend the call in the ToolCall comment format shown below.

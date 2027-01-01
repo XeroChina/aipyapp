@@ -5,7 +5,8 @@ import json
 import requests
 from collections import Counter
 
-from .base import BaseClient, AIMessage
+from .base import BaseClient, AIMessage, StreamInterruptedMessage, merge_headers
+from .usage import normalize_usage
 
 # https://github.com/ollama/ollama/blob/main/docs/api.md
 class OllamaClient(BaseClient):
@@ -17,26 +18,46 @@ class OllamaClient(BaseClient):
         return super().usable() and self.base_url
     
     def _parse_usage(self, response):
-        ret = Counter({
-            'input_tokens': response['prompt_eval_count'],
-            'output_tokens': response['eval_count'],
-            'total_tokens': response['prompt_eval_count'] + response['eval_count']
-        })
-        return ret
+        # 兼容 Ollama 的 prompt_eval_count/eval_count 及新版缓存/推理字段
+        return normalize_usage(response)
 
-    def _parse_stream_response(self, response, stream_processor):
+    def _parse_stream_response(self, response, stream_processor, *, preempt=None):
+        usage = Counter()
+        interrupted = False
         with stream_processor as lm:
-            for chunk in response.iter_lines():
-                chunk = chunk.decode(encoding='utf-8')
-                msg = json.loads(chunk)
-                if msg['done']:
-                    usage = self._parse_usage(msg)
-                    break
+            try:
+                for chunk in response.iter_lines():
+                    if preempt is not None and preempt.is_interrupted():
+                        interrupted = True
+                        lm.interrupted = True
+                        break
+                    chunk = chunk.decode(encoding='utf-8')
+                    msg = json.loads(chunk)
+                    if msg['done']:
+                        usage = self._parse_usage(msg)
+                        break
 
-                if 'message' in msg and 'content' in msg['message'] and msg['message']['content']:
-                    content = msg['message']['content']
-                    lm.process_chunk(content)
+                    if 'message' in msg and 'content' in msg['message'] and msg['message']['content']:
+                        content = msg['message']['content']
+                        lm.process_chunk(content)
+                    if preempt is not None and preempt.is_interrupted():
+                        interrupted = True
+                        lm.interrupted = True
+                        break
+            except Exception:
+                if preempt is not None and preempt.is_interrupted():
+                    interrupted = True
+                    lm.interrupted = True
+                else:
+                    raise
 
+        if interrupted or (preempt is not None and preempt.is_interrupted()):
+            return StreamInterruptedMessage(
+                content=lm.content,
+                reason=lm.reason or None,
+                usage=usage,
+                emitted=bool(getattr(lm, "emitted", False)),
+            )
         return AIMessage(content=lm.content, usage=usage)
 
     def _parse_response(self, response):
@@ -76,14 +97,14 @@ class OllamaClient(BaseClient):
         # 设置 messages
         api_params["messages"] = messages
 
-        # 处理 extra_headers
-        extra_headers = kwargs.pop('extra_headers', None)
+        # 处理 extra_headers，配置中的请求头（如desktop下发的任务元数据）优先
+        extra_headers = merge_headers(kwargs.pop('extra_headers', None), self.config.extra_headers)
 
         response = self._session.post(
             f"{self.base_url}/api/chat",
             json=api_params,
             timeout=self.config.timeout,
-            headers=extra_headers,
+            headers=extra_headers or None,
         )
         response.raise_for_status()
         return response

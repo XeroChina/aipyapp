@@ -5,7 +5,7 @@
 
 import re
 import json
-from typing import List, Dict, Any, Literal
+from typing import List, Dict, Any, Iterator, Literal, NamedTuple
 from enum import Enum
 from uuid import uuid4
 
@@ -15,14 +15,51 @@ from pydantic import BaseModel, ValidationError, Field
 
 from .types import Errors
 from .blocks import CodeBlock
-from .toolcalls import ToolCall, ToolName, ToolSource
+from .tools import ToolCall, ToolName, ToolSource
 from .chat import ChatMessage
 from .utils import repair_json_string
 
 FRONT_MATTER_PATTERN = r"^\s*---\s*\n(.*?)\n---\s*"
 
 BLOCK_PATTERN = re.compile(r'<!--\s*Block-Start:\s*(\{.*?\})\s*-->\s*(?P<ticks>`{3,})(\w+)?\s*\n(.*?)\n(?P=ticks)\s*<!--\s*Block-End:\s*(\{.*?\})\s*-->', re.DOTALL)
-TOOLCALL_PATTERN = re.compile(r'<!--\s*ToolCall:\s*(\{.*?\})\s*-->')
+TOOLCALL_START_PATTERN = re.compile(r'<!--\s*ToolCall:\s*')
+TOOLCALL_CLOSE_PATTERN = re.compile(r'[ \t]*(?:-->)?')
+_JSON_DECODER = json.JSONDecoder()
+
+
+class ToolCallMarker(NamedTuple):
+    """文本中的一个 ToolCall 标记"""
+
+    start: int  # 标记起点（<!--）
+    end: int  # 标记终点（含 -->）
+    json_str: str
+    data: Any = None  # JSON 解码成功时的对象
+    error: json.JSONDecodeError | None = None  # JSON 解码失败时的异常
+
+
+def iter_toolcall_markers(text: str) -> Iterator[ToolCallMarker]:
+    """逐个解出 ToolCall 标记。
+
+    JSON 的结束位置由 raw_decode 决定，而不是靠正则猜 `}`：同一行出现多个标记
+    不会被合并，JSON 字符串里的 `-->`、`}` 也不会提前截断。
+    JSON 无效时截到下一个标记或行尾，不影响后面的标记。
+    """
+    pos = 0
+    while match := TOOLCALL_START_PATTERN.search(text, pos):
+        json_start = match.end()
+        try:
+            data, json_end = _JSON_DECODER.raw_decode(text, json_start)
+        except json.JSONDecodeError as e:
+            next_marker = TOOLCALL_START_PATTERN.search(text, json_start)
+            line_end = text.find('\n', json_start)
+            stops = [p for p in (next_marker.start() if next_marker else -1, line_end) if p >= 0]
+            stop = min(stops) if stops else len(text)
+            yield ToolCallMarker(match.start(), stop, text[json_start:stop], error=e)
+            pos = stop
+            continue
+        end = TOOLCALL_CLOSE_PATTERN.match(text, json_end).end()
+        yield ToolCallMarker(match.start(), end, text[json_start:json_end], data=data)
+        pos = end
 
 
 class ParseErrorType(str, Enum):
@@ -76,6 +113,7 @@ class Response(BaseModel):
     code_blocks: List[CodeBlock] | None = Field(default=None, description="Code blocks")
     tool_calls: List[ToolCall] | None = Field(default=None, description="Tool calls")
     errors: Errors | None = Field(default=None, description="Errors")
+    interrupted: bool = Field(default=False, exclude=True, description="Whether the underlying LLM request was preempted by a steering message")
 
     @property
     def log(self):
@@ -115,12 +153,16 @@ class Response(BaseModel):
 
         errors.extend(self._parse_code_blocks(markdown))
 
-        # 解析工具调用
-        errors.extend(self._parse_tool_calls(markdown))
-
-        # Parse native tool calls from AIMessage
+        # Parse tool calls. The two modes are mutually exclusive:
+        # - openai_call mode: the model returns native tool_calls on the AIMessage,
+        #   so only _parse_native_tool_calls applies.
+        # - aipy_call mode: the model emits tool calls as markdown markers in the
+        #   text, so only _parse_tool_calls applies.
+        # Short-circuit on the message content to avoid an unnecessary regex scan.
         if hasattr(message.message, 'tool_calls') and message.message.tool_calls:
             errors.extend(self._parse_native_tool_calls(message.message.tool_calls))
+        else:
+            errors.extend(self._parse_tool_calls(markdown))
 
         # Check for silent failure: finish_reason is 'tool_calls' but no tool calls parsed
         if hasattr(message.message, 'finish_reason') and message.message.finish_reason == 'tool_calls':
@@ -214,13 +256,15 @@ class Response(BaseModel):
         """解析工具调用"""
         errors = Errors()
         tool_calls = []
-        for match in TOOLCALL_PATTERN.finditer(markdown):
-            json_str = match.group(1)
+        for marker in iter_toolcall_markers(markdown):
+            json_str = marker.json_str
+            if marker.error:
+                errors.add("Invalid JSON in ToolCall", json_str=json_str, exception=str(marker.error), error_type=ParseErrorType.JSON_DECODE_ERROR)
+                continue
 
-            try:
-                data = json.loads(json_str)
-            except json.JSONDecodeError as e:
-                errors.add("Invalid JSON in ToolCall", json_str=json_str, exception=str(e), error_type=ParseErrorType.JSON_DECODE_ERROR)
+            data = marker.data
+            if not isinstance(data, dict):
+                errors.add("ToolCall must be a JSON object", json_str=json_str, error_type=ParseErrorType.INVALID_FORMAT)
                 continue
 
             name = data.get("name")

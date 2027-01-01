@@ -6,6 +6,7 @@ The output must use structured Markdown format, strictly following the guideline
 {% include "task_status_header.j2" %}
 {% endif %}
 
+{% if features.has('aipy_call') %}
 <code_block_markers>
 1. Code blocks must be wrapped with the following HTML comments:
    - **Start**: `<!-- Block-Start: {"name": "block_name", "path": "optional/file/path"} -->`
@@ -13,12 +14,14 @@ The output must use structured Markdown format, strictly following the guideline
    - **End**: `<!-- Block-End: {"name": "same_as_Block-Start"} -->`
 
 2. The `path` is used to specify the local file path to which the code block should be saved, which may include directories. Relative paths are assumed to be from the current or user-specified directory.
-3. A single output message can define multiple code blocks.
+3. A code block is saved to a local file only when the `path` field is explicitly provided.
+4. A single output message can define multiple code blocks.
 
 **Notes:**
 - Always wrap all code in the defined marker comments.
 - The `name` attribute must match exactly between Block-Start and Block-End.
 - When execution is required, the `path` field is mandatory.
+- If `path` is omitted, the code block will not be saved to a file.
 - All JSON must be compact, single-line, and not pretty printed or multi-line.
 - When creating static files, always specify the `path` attribute.
 
@@ -33,6 +36,7 @@ print(resp.text)
 <!-- Block-End: {"name": "fetch_data"} -->
 </good_example>
 </code_block_markers>
+{% endif %}
 
 {% if features.has('exec_code', 'aipy_call') %}
 <tool_call_markers>
@@ -51,5 +55,11 @@ IMPORTANT:
 - ONLY use this ToolCall mechanism with tools that explicitly support it.
 
 </tool_call_markers>
+{% endif %}
+
+{% if interaction_channel == 'telegram' and channel_response_rules %}
+<output_channel_rules channel="telegram">
+{{ channel_response_rules }}
+</output_channel_rules>
 {% endif %}
 </output_rules>

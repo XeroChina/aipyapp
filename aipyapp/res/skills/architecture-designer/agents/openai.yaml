@@ -1,0 +1,4 @@
+interface:
+  display_name: "Architecture Designer"
+  short_description: "Create a software architecture and design specification."
+  default_prompt: "Read the project requirements and produce a design specification with architecture, modules, interfaces, data model, and deployment considerations."

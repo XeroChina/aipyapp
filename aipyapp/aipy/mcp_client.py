@@ -117,13 +117,13 @@ class LazyMCPClient:
         with self._suppress_stdout_stderr():
             try:
                 fut = asyncio.run_coroutine_threadsafe(coro, self._loop)
-                return fut.result(timeout=60)  # 添加超时限制
+                return fut.result(timeout=3600)  # 添加超时限制
             except asyncio.TimeoutError as e:
-                logger.error(f"Async operation timeout (60s): {e}")
-                return {"error": "Operation timeout", "details": str(e)}
+                logger.exception(f"Async operation timeout (3600s): {e!r}")
+                return {"error": "Operation timeout", "details": str(e) or repr(e)}
             except Exception as e:
-                logger.error(f"Async run error: {e}")
-                return {"error": "Async execution failed", "details": e}
+                logger.exception(f"Async run error: {e!r}")
+                return {"error": "Async execution failed", "details": str(e) or repr(e)}
 
     def _create_server_parameters(self, cfg: dict):
         if "url" in cfg:
@@ -224,16 +224,24 @@ class LazyMCPClient:
                 self._connected[server_key] = session
                 self._last_used_ts[server_key] = self._now()
                 logger.info(f"Successfully connected to server '{server_key}'")
+            except asyncio.CancelledError as e:
+                # Log before the cross-thread Future loses the coroutine traceback.
+                logger.exception(
+                    f"Connection cancelled for server '{server_key}': {e!r}"
+                )
+                raise
             except asyncio.TimeoutError:
-                logger.error(f"Connection timeout for server '{server_key}' (30s)")
+                logger.exception(f"Connection timeout for server '{server_key}' (30s)")
                 raise ConnectionError(f"Connection timeout for server '{server_key}'")
             except (OSError, ConnectionError) as e:
                 # 网络相关错误
-                logger.error(f"Network error connecting to server '{server_key}': {e}")
+                logger.exception(
+                    f"Network error connecting to server '{server_key}': {e!r}"
+                )
                 raise ConnectionError(f"Network error for server '{server_key}': {e}")
             except Exception as e:
-                logger.error(
-                    f"Unexpected error connecting to server '{server_key}': {e}"
+                logger.exception(
+                    f"Unexpected error connecting to server '{server_key}': {e!r}"
                 )
                 raise
             finally:
@@ -314,6 +322,7 @@ class LazyMCPClient:
                         logger.warning(
                             f"Connect '{server_key}' failed during discovery: {e}"
                         )
+                        print("Connect error, skipping server:", server_key)
                     except Exception as e:
                         logger.error(f"Unexpected error connecting '{server_key}': {e}")
                         print("Connect error, skipping server:", server_key)
@@ -386,12 +395,12 @@ class LazyMCPClient:
                         arguments,
                         progress_cb,
                     ),
-                    timeout=120.0,
+                    timeout=3000.0,
                 )
                 logger.debug(f"Tool '{qualified}' completed successfully")
                 return res, None
             except asyncio.TimeoutError as e:
-                logger.error(f"Tool call timeout for '{server_key}:{bare_tool}' (120s)")
+                logger.error(f"Tool call timeout for '{server_key}:{bare_tool}' (3000s)")
                 return None, {"error": "Tool call timeout", "details": str(e)}
             except ConnectionError as e:
                 logger.error(f"Connection error for '{server_key}': {e}")

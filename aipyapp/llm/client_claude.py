@@ -4,7 +4,8 @@
 from typing import Any, Dict
 from collections import Counter
 
-from .base import BaseClient, MessageRole, AIMessage
+from .base import BaseClient, MessageRole, AIMessage, StreamInterruptedMessage, merge_headers
+from .usage import normalize_usage
 
 # https://docs.anthropic.com/en/api/messages
 class ClaudeClient(BaseClient):
@@ -24,29 +25,54 @@ class ClaudeClient(BaseClient):
         return super().usable() and self.config.api_key
     
     def _parse_usage(self, response):
-        usage = response.usage
-        ret = Counter({
-            'input_tokens': usage.input_tokens,
-            'output_tokens': usage.output_tokens,
-            'total_tokens': usage.input_tokens + usage.output_tokens
-        })
-        return ret
+        # Anthropic 的缓存 token 独立于 input_tokens，由 normalize_usage() 映射
+        return normalize_usage(response.usage)
 
-    def _parse_stream_response(self, response, stream_processor):
-        usage = Counter()    
+    def _parse_stream_response(self, response, stream_processor, *, preempt=None):
+        usage = Counter()
+        interrupted = False
+
+        def _merge_stream_usage(payload):
+            # message_start 上报输入/缓存量，message_delta 上报最终输出量；
+            # 两者均为累计值，按字段取最大值以免相互覆盖
+            normalized = normalize_usage(payload)
+            for key, value in normalized.items():
+                usage[key] = max(usage.get(key, 0), value)
+            usage['total_tokens'] = usage.get('input_tokens', 0) + usage.get('output_tokens', 0)
+
         with stream_processor as lm:
-            for event in response:
-                if hasattr(event, 'delta') and hasattr(event.delta, 'text') and event.delta.text:
-                    content = event.delta.text
-                    lm.process_chunk(content)
-                elif hasattr(event, 'message') and hasattr(event.message, 'usage') and event.message.usage:
-                    usage['input_tokens'] += getattr(event.message.usage, 'input_tokens', 0)
-                    usage['output_tokens'] += getattr(event.message.usage, 'output_tokens', 0)
-                elif hasattr(event, 'usage') and event.usage:
-                    usage['input_tokens'] += getattr(event.usage, 'input_tokens', 0)
-                    usage['output_tokens'] += getattr(event.usage, 'output_tokens', 0)
+            try:
+                for event in response:
+                    if preempt is not None and preempt.is_interrupted():
+                        interrupted = True
+                        lm.interrupted = True
+                        break
+                    if hasattr(event, 'delta') and hasattr(event.delta, 'text') and event.delta.text:
+                        content = event.delta.text
+                        lm.process_chunk(content)
+                    elif hasattr(event, 'message') and hasattr(event.message, 'usage') and event.message.usage:
+                        _merge_stream_usage(event.message.usage)
+                    elif hasattr(event, 'usage') and event.usage:
+                        _merge_stream_usage(event.usage)
+                    if preempt is not None and preempt.is_interrupted():
+                        interrupted = True
+                        lm.interrupted = True
+                        break
+            except Exception:
+                if preempt is not None and preempt.is_interrupted():
+                    interrupted = True
+                    lm.interrupted = True
+                else:
+                    raise
 
         usage['total_tokens'] = usage['input_tokens'] + usage['output_tokens']
+        if interrupted or (preempt is not None and preempt.is_interrupted()):
+            return StreamInterruptedMessage(
+                content=lm.content,
+                reason=lm.reason or None,
+                usage=usage,
+                emitted=bool(getattr(lm, "emitted", False)),
+            )
         return AIMessage(content=lm.content, usage=usage)
 
     def _parse_response(self, response):
@@ -68,7 +94,7 @@ class ClaudeClient(BaseClient):
             params['system'] = self._system_prompt
 
         # 处理 extra_headers
-        extra_headers = kwargs.pop('extra_headers', None)
+        extra_headers = merge_headers(kwargs.pop('extra_headers', None), self.config.extra_headers)
         if extra_headers:
             params['extra_headers'] = extra_headers
 
@@ -77,6 +103,9 @@ class ClaudeClient(BaseClient):
     def get_completion(self, messages: list[Dict[str, Any]], **kwargs) -> AIMessage:
         if not self._client:
             self._client = self._get_client()
+        if self._active_preempt is not None:
+            if not self._active_preempt.begin_request(self._client):
+                return None
 
         # 获取 API 参数
         api_params = self.get_api_params(**kwargs)

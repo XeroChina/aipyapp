@@ -1,0 +1,4 @@
+interface:
+  display_name: "Software Factory Orchestrator"
+  short_description: "Coordinate end-to-end software delivery across staged skills."
+  default_prompt: "Coordinate the software project across requirements, design, implementation, testing, security review, and release packaging, and keep all stage outputs linked and delivery-oriented."

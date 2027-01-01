@@ -11,7 +11,9 @@ from .response import Response, TaskCompleted, TaskCannotContinue
 from ..exec import ExecResult, ProcessResult, PythonResult
 from .blocks import CodeBlock
 from .chat import ChatMessage
-from .toolcalls import ToolCall, ToolCallResult
+from .tools import ToolCall, ToolCallResult
+from .step import Round
+from .todo import TodoItem
 
 # ==================== Strongly-Typed Event System ====================
 
@@ -25,6 +27,9 @@ class BaseEvent(BaseModel):
         description="Unix timestamp when the event occurred"
     )
     
+    parent_task_id: str | None  = Field(None, title="Parent Task ID", description="ID of the parent run/task")
+    subtask_id: str | None  = Field(None, title="Task ID", description="ID of the current run/task")
+
     model_config = ConfigDict(extra='allow', arbitrary_types_allowed=True, discriminator='name')
 
     @classmethod
@@ -38,7 +43,10 @@ class TypedEvent:
         self.name = typed_event.name
         # Create data dict for compatibility with existing code
         self.data = {}
-        for field_name, field_value in typed_event.model_dump().items():
+        # ToolCallCompletedEvent stores concrete tool result subclasses behind the
+        # ToolResult base type. Preserve subclass fields such as MCP `content` and
+        # `structuredContent` when converting the typed event to its legacy dict.
+        for field_name, field_value in typed_event.model_dump(serialize_as_any=True).items():
             if field_name != 'name':  # name is already set separately
                 self.data[field_name] = field_value
     
@@ -108,8 +116,9 @@ class TypedEventBus:
         typed_event = TypedEvent(event)
         for handler in self._listeners.get(event.name, []):
             try:
+                # print("[EVENT]", typed_event, file=__import__("sys").stderr)
                 handler(typed_event)
-            except Exception as e:
+            except Exception:
                 self._eb_logger.exception(f"Error handling event {event.name}")
 
     def emit(self, event_name: str, **kwargs) -> BaseEvent:
@@ -142,6 +151,30 @@ class TypedEventBus:
         
         if count > 0:
             self._eb_logger.info(f"Registered {count} events for {obj.__class__.__name__}")
+
+    def remove_listener(self, obj):
+        """Remove an event listener object (mirror of :meth:`add_listener`).
+
+        Removes every handler previously registered for ``obj`` from all event
+        keys. Returns the number of handlers removed.
+        """
+        removed = 0
+        handlers = []
+        if hasattr(obj, 'get_handlers'):
+            handlers = list(getattr(obj, 'get_handlers')().values())
+        else:
+            for attr_name in dir(obj):
+                if attr_name.startswith('on_') and callable(getattr(obj, attr_name)):
+                    handlers.append(getattr(obj, attr_name))
+
+        for event_name, event_handlers in self._listeners.items():
+            for handler in list(event_handlers):
+                if handler in handlers or getattr(handler, '__func__', None) in handlers:
+                    event_handlers.remove(handler)
+                    removed += 1
+        if removed > 0:
+            self._eb_logger.info(f"Removed {removed} events for {obj.__class__.__name__}")
+        return removed
 
 # ==================== Event Type Definitions ====================
 
@@ -180,19 +213,6 @@ class TaskStatusEvent(BaseEvent):
     name: Literal["task_status"] = "task_status"
     status: TaskCompleted | TaskCannotContinue = Field(..., title="Status", description="Current task status information")
 
-class TaskStoppedEvent(BaseEvent):
-    """Event fired when Step.run stops because Task.stop() was requested"""
-    name: Literal["task_stopped"] = "task_stopped"
-    step: Optional[int] = Field(None, title="Step", description="Step index that was stopped")
-    rounds: Optional[int] = Field(None, title="Rounds", description="Rounds completed before the stop was honoured")
-
-class MaxRoundsReachedEvent(BaseEvent):
-    """Event fired when a step exhausted max_rounds without finishing"""
-    name: Literal["max_rounds_reached"] = "max_rounds_reached"
-    step: Optional[int] = Field(None, title="Step", description="Step index that hit the limit")
-    rounds: Optional[int] = Field(None, title="Rounds", description="Number of rounds executed")
-    max_rounds: Optional[int] = Field(None, title="Max Rounds", description="Configured max_rounds value")
-
 # ==================== LLM Interaction Events ====================
 
 class RequestStartedEvent(BaseEvent):
@@ -216,11 +236,21 @@ class StreamCompletedEvent(BaseEvent):
     name: Literal["stream_completed"] = "stream_completed"
     llm: Optional[str] = Field(None, title="LLM", description="Name of the streaming LLM")
 
+
+class StreamInterruptedEvent(BaseEvent):
+    """Event fired when LLM streaming is preempted before completion"""
+    name: Literal["stream_interrupted"] = "stream_interrupted"
+    llm: Optional[str] = Field(None, title="LLM", description="Name of the streaming LLM")
+    content: str = Field("", title="Content", description="Partial content emitted before interruption")
+    reason: str = Field("", title="Reason", description="Partial reasoning emitted before interruption")
+    emitted: bool = Field(False, title="Emitted", description="Whether any chunk was emitted to the UI")
+    interrupted_by: str = Field("steer", title="Interrupted By", description="Reason for stream preemption")
+
 class StreamEvent(BaseEvent):
     """Event fired for each streaming chunk"""
     name: Literal["stream"] = "stream"
     llm: Optional[str] = Field(None, title="LLM", description="Name of the streaming LLM")
-    lines: Optional[List[str]] = Field(None, title="Lines", description="Streaming content lines")
+    chunk: Optional[str] = Field(None, title="Chunk", description="Streaming content chunk, emitted as received")
     reason: Optional[bool] = Field(None, title="Reason", description="Whether this chunk contains reasoning")
 
 # ==================== Message Parsing Events ====================
@@ -228,7 +258,9 @@ class StreamEvent(BaseEvent):
 class ParseReplyCompletedEvent(BaseEvent):
     """Event fired when parsing LLM response"""
     name: Literal["parse_reply_completed"] = "parse_reply_completed"
+    user_message: Union[ChatMessage, List[ChatMessage], None] = Field(None, title="User Message", description="Original user message(s) sent to LLM; a list when the round fed back multiple tool result messages")
     response: Response = Field(..., title="Response", description="Parsed response object")
+    round: Round | None = Field(None, title="Round", description="Associated round object")
 
 # ==================== Code Execution Events ====================
 
@@ -272,6 +304,21 @@ class ToolCallCompletedEvent(BaseEvent):
     name: Literal["tool_call_completed"] = "tool_call_completed"
     result: ToolCallResult = Field(..., title="Result", description="Tool call result object")
 
+class FinalResponseSubmittedEvent(BaseEvent):
+    """Event fired when final response is submitted via Finish tool"""
+    name: Literal["final_response_submitted"] = "final_response_submitted"
+    status: str = Field(..., title="Task Status", description="Task completion status (success or failure)")
+    deliverables: Optional[List[str]] = Field(None, title="Deliverables", description="List of generated file paths")
+
+class TodoUpdatedEvent(BaseEvent):
+    """Event fired when the todo list is updated via TodoWrite tool"""
+    name: Literal["todo_updated"] = "todo_updated"
+    todos: List[TodoItem] = Field(
+        default_factory=list,
+        title="Todos",
+        description="Full todo list after the update",
+    )
+
 # ==================== Function Calling Events ====================
 
 class FunctionCallStartedEvent(BaseEvent):
@@ -309,6 +356,33 @@ class ShowImageEvent(BaseEvent):
     path: Optional[str] = Field(None, title="Path", description="Local file path to the image")
     url: Optional[str] = Field(None, title="URL", description="URL to the image")
 
+# ==================== Context Compaction Events ====================
+
+class ContextCompactionStartedEvent(BaseEvent):
+    """Event fired before a (potentially slow, LLM-backed) context compaction begins"""
+    name: Literal["context_compaction_started"] = "context_compaction_started"
+    reason: str = Field(..., title="Reason", description="Why compaction was triggered (manual/automatic/context_overflow/finish_reason_length/...)")
+    message_count: int = Field(..., title="Message Count", description="Number of messages in context before compaction")
+    tokens: int = Field(..., title="Tokens", description="Total tokens in context before compaction")
+    context_window_tokens: Optional[int] = Field(None, title="Context Window Tokens", description="Model context window size in tokens")
+    retained_tokens: Optional[int] = None
+
+class ContextCompactionCompletedEvent(BaseEvent):
+    """Event fired when a context compaction attempt finishes, successfully or not"""
+    name: Literal["context_compaction_completed"] = "context_compaction_completed"
+    reason: str = Field(..., title="Reason", description="Why compaction was triggered")
+    success: bool = Field(..., title="Success", description="Whether compaction succeeded")
+    changed: bool = Field(True, title="Changed", description="Whether compaction actually mutated the context")
+    tokens_before: Optional[int] = Field(None, title="Tokens Before", description="Total tokens in context before compaction")
+    tokens_after: Optional[int] = Field(None, title="Tokens After", description="Total tokens in context after compaction")
+    tokens_saved: Optional[int] = Field(None, title="Tokens Saved", description="Tokens saved by compaction")
+    context_window_tokens: Optional[int] = Field(None, title="Context Window Tokens", description="Model context window size in tokens")
+    retained_tokens_before: Optional[int] = None
+    retained_tokens_after: Optional[int] = None
+    messages_before: Optional[int] = Field(None, title="Messages Before", description="Number of messages before compaction")
+    messages_after: Optional[int] = Field(None, title="Messages After", description="Number of messages after compaction")
+    error: Optional[str] = Field(None, title="Error", description="Error message if compaction failed")
+
 # ==================== System Events ====================
 
 class ExceptionEvent(BaseEvent):
@@ -330,14 +404,6 @@ class StepDeletedEvent(BaseEvent):
     step_info: str = Field(..., title="Step Info", description="Information about the deleted step")
     cleaned_messages: int = Field(..., title="Cleaned Messages", description="Number of messages cleaned up")
     tokens_saved: int = Field(..., title="Tokens Saved", description="Number of tokens saved by deletion")
-
-class StepCleanupCompletedEvent(BaseEvent):
-    """Event fired when step cleanup completes"""
-    name: Literal["step_cleanup_completed"] = "step_cleanup_completed"
-    cleaned_messages: int = Field(..., title="Cleaned Messages", description="Number of messages cleaned up")
-    remaining_messages: int = Field(..., title="Remaining Messages", description="Number of messages remaining after cleanup")
-    tokens_saved: int = Field(..., title="Tokens Saved", description="Number of tokens saved by cleanup")
-    tokens_remaining: int = Field(..., title="Tokens Remaining", description="Number of tokens remaining after cleanup")
 
 # ==================== Event Factory ====================
 

@@ -1,11 +1,11 @@
-{# 
+{#
 参数:
 - Python 字典：
     - python_version: 字符串，Python 版本
     - util_functions: 字典，工具函数列表
     - tool_functions: 字典，工具函数列表
 #}
-{% set preinstalled_packages = "requests,numpy,pandas,matplotlib,seaborn,bs4,yaml,openai,jinja2" %}
+{% set preinstalled_packages = "requests,numpy,seaborn,yaml,openai,jinja2" %}
 <python_execution_environment>
 Python version: {{ python_version }}
 
@@ -21,6 +21,11 @@ The `utils` object is available globally in your code and provides a collection 
 
 Simply use `utils.function_name()` directly in your code.
 
+**IMPORTANT SCOPE RULE:**
+- `utils` is only for temporary execution snippets that run inside the AiPy execution environment.
+- When generating project source files, library code, application code, CLI scripts, tests, or any code intended to run in a normal Python environment, DO NOT use `utils`.
+- For project code, use only the Python standard library and normal third-party packages explicitly required by the project.
+
 Example:
 ```python
 # CORRECT: Use utils directly without import
@@ -29,6 +34,19 @@ utils.set_state(success=True, result="done")
 # WRONG: Do not do this
 import utils
 from aipyapp import utils
+```
+
+Project-code examples:
+```python
+# CORRECT: normal project code
+from pathlib import Path
+
+def load_config(path: str) -> str:
+    return Path(path).read_text(encoding="utf-8")
+
+# WRONG: do not leak runtime-only helpers into project files
+def load_config(path: str) -> str:
+    return utils.load_shared_data(path)
 ```
 
 <functions>

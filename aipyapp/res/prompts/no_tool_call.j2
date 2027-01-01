@@ -1,0 +1,60 @@
+{# 上一条回复没有工具调用（也没有代码块写入文件）时的提示
+参数:
+- attempt: 当前是第几次提醒（从 1 开始）
+- max_retries: 最大提醒次数，达到后指令被终止
+- blocks: 上一条回复中的代码块 [{name, path, saved}]
+- unparsed_tool_call: 未能解析的工具调用标记片段
+- tool_names: 当前可用的工具名
+- instruction: 当前指令（已截断），最后一次提醒时附上
+- saved_files: 本次指令中已写入的文件，最后一次提醒时附上
+#}
+<no_tool_call_error>
+{% if unparsed_tool_call %}
+{% include 'unparsed_tool_call.j2' %}
+
+{% endif %}
+{% if blocks %}
+{% if unparsed_tool_call %}
+
+{% endif %}
+Your last response contained code block(s) {% for b in blocks %}`{{ b.name }}`{% if not loop.last %}, {% endif %}{% endfor %} but no tool call.
+Code blocks are NOT executed automatically.
+{% for b in blocks %}
+{% if b.path %}
+- `{{ b.name }}` could NOT be saved to {{ b.path }}, check the path and write it again.
+{% else %}
+- `{{ b.name }}` has no `path`, so it was not saved either. Add a `path` to Block-Start to save it as a file.
+{% endif %}
+{% endfor %}
+To run a code block, call `Exec` with {"name": "<block name>"}.
+{% elif not unparsed_tool_call %}
+Your last response was plain text without any tool call. This is not allowed.
+{% endif %}
+
+ALL responses MUST be delivered via a tool call. There is no exception.
+
+- If you announced your next action, perform it NOW in this response via a tool call. Do not just describe it.
+- If the task is complete or you want to reply to the user, output your reply as text, then call `Finish` with the status field.
+
+{% include 'tool_call_format_reminder.j2' %}
+{% if attempt >= max_retries - 1 %}
+
+WARNING: This is reminder #{{ attempt }} of {{ max_retries }}. If you do not use a tool call in your next response, this instruction will be terminated and marked as FAILED.
+{% if instruction %}
+
+Current instruction (for reference):
+<instruction>
+{{ instruction }}
+</instruction>
+{% endif %}
+{% if saved_files %}
+
+Files written so far for this instruction:
+{% for f in saved_files %}
+- {{ f }}
+{% endfor %}
+{% endif %}
+{% endif %}
+
+Please continue by calling the correct tool (`Finish` or another tool) now.
+</no_tool_call_error>

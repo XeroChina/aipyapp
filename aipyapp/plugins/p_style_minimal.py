@@ -2,18 +2,18 @@
 # -*- coding: utf-8 -*-
 
 from functools import wraps
-import sys
 import json
+import sys
 
 from rich.tree import Tree
 from rich.text import Text
 from rich.console import Console
-from rich.status import Status
 from rich.syntax import Syntax
 from rich.progress import Progress, TimeElapsedColumn
 
 from aipyapp.display import RichDisplayPlugin
 from aipyapp import T
+from aipyapp.aipy.tools import ToolName
 
 def restore_output(func):
     @wraps(func)
@@ -43,7 +43,9 @@ class DisplayMinimal(RichDisplayPlugin):
 
     def _get_title(self, title: str, *args, style: str = "info", prefix: str = "\n"):
         text = Text(f"{prefix}● {title}".format(*args), style=style)
-        text.highlight_words(args, style="bold white")
+        words = [str(a) for a in args if a is not None and str(a)]
+        if words:
+            text.highlight_words(words, style="bold white")
         return text
     
     def on_exception(self, event):
@@ -128,11 +130,12 @@ class DisplayMinimal(RichDisplayPlugin):
             
     def on_stream(self, event):
         """LLM 流式响应事件处理"""
-        lines = event.typed_event.lines
+        chunk = event.typed_event.chunk
         reason = event.typed_event.reason
 
         if not reason:  # 只统计非思考内容
-            self.received_lines += len(lines) if lines else 0
+            # chunk 是增量文本，按换行数累计行数
+            self.received_lines += (chunk or "").count('\n')
             # 使用 Status 在同一行更新进度
             if self.status:
                 title = self._get_title(T("Receiving response... ({})"), self.received_lines)
@@ -213,9 +216,9 @@ class DisplayMinimal(RichDisplayPlugin):
         
         if response.tool_calls:
             tool_calls = response.tool_calls
-            exec_count = sum(1 for tool_call in tool_calls if tool_call.name == tool_call.name.EXEC)
-            edit_count = sum(1 for tool_call in tool_calls if tool_call.name == tool_call.name.EDIT)
-            subtask_count = sum(1 for tool_call in tool_calls if tool_call.name == tool_call.name.SUBTASK)
+            exec_count = sum(1 for tool_call in tool_calls if tool_call.name == ToolName.EXEC)
+            edit_count = sum(1 for tool_call in tool_calls if tool_call.name == ToolName.EDIT)
+            subtask_count = sum(1 for tool_call in tool_calls if tool_call.name == ToolName.SUBTASK)
 
             if exec_count > 0:
                 tree.add(f"{T('Execution')}: {exec_count}")
@@ -314,9 +317,13 @@ class DisplayMinimal(RichDisplayPlugin):
     def on_tool_call_started(self, event):
         """工具调用开始事件处理"""
         tool_call = event.typed_event.tool_call
+        if tool_call.tool_name == 'Finish':
+            return
         title = self._get_title(T("Start calling tool {}"), tool_call.tool_name)
         tree = Tree(title)
-        args = tool_call.arguments.model_dump_json()
+        args = json.dumps(
+            self._args_to_dict(tool_call.arguments), ensure_ascii=False, default=str
+        )
         tree.add(args[:64] + '...' if len(args) > 64 else args)
         self.console.print(tree)
 
@@ -324,11 +331,30 @@ class DisplayMinimal(RichDisplayPlugin):
         """MCP 工具调用结果事件处理"""
         typed_event = event.typed_event
         result = typed_event.result
+        if result.tool_name == 'Finish':
+            return
         title = self._get_title(T("Tool call result {}"), result.tool_name)
         tree = Tree(title)
         json_result = result.result.model_dump_json(exclude_none=True, exclude_defaults=True)
         tree.add(json_result[:64] + '...' if len(json_result) > 64 else json_result)
         self.console.print(tree)
+
+    def on_final_response_submitted(self, event):
+        """LLM 提交最终回复事件处理"""
+        status = getattr(event.typed_event, 'status', 'success')
+        deliverables = getattr(event.typed_event, 'deliverables', None)
+
+        if status == 'success':
+            self.console.print(f"✅ {T('Task completed')}")
+        else:
+            self.console.print(f"❌ {T('Task failed')}")
+
+        if deliverables:
+            from rich.tree import Tree
+            tree = Tree(f"📦 {T('Deliverables')}")
+            for file_path in deliverables:
+                tree.add(f"📄 {file_path}")
+            self.console.print(tree)
 
     def on_step_completed(self, event):
         """任务总结事件处理"""
@@ -341,18 +367,6 @@ class DisplayMinimal(RichDisplayPlugin):
             tree.add(Syntax(response, "markdown", word_wrap=True))
         tree.add(f"{T('Summary')}: {summary.get('summary', '') if summary else ''}")
         self.console.print(tree)
-
-    def on_step_cleanup_completed(self, event):
-        """Step清理完成事件处理 - 简约风格"""
-        typed_event = event.typed_event
-        cleaned_messages = typed_event.cleaned_messages
-        tokens_saved = typed_event.tokens_saved
-        # 简约显示：只显示关键信息
-        if cleaned_messages > 0:
-            title = self._get_title(T("🧹 Cleaned {} messages, saved {} tokens"), cleaned_messages, tokens_saved, style="dim cyan")
-        else:
-            title = self._get_title(T("🧹 No cleanup needed"), style="dim cyan")
-        self.console.print(title)
 
     def on_upload_result(self, event):
         """云端上传结果事件处理"""
@@ -369,6 +383,26 @@ class DisplayMinimal(RichDisplayPlugin):
         message = event.typed_event.message
         status = event.typed_event.status or 'info'
         title = self._get_title(message, style=status)
+        self.console.print(title)
+
+    def on_context_compaction_started(self, event):
+        """上下文压缩开始事件处理"""
+        title = self._get_title(T("Compacting context..."))
+        self.console.print(title)
+
+    def on_context_compaction_completed(self, event):
+        """上下文压缩结束事件处理"""
+        data = event.typed_event
+        if not data.success:
+            title = self._get_title(T("Context compaction failed: {}"), data.error, style="error")
+        elif not data.changed:
+            title = self._get_title(T("Context compaction skipped: nothing to summarize"))
+        else:
+            title = self._get_title(
+                T("Context compacted: {}→{} messages, {}→{} tokens, saved {} tokens"),
+                data.messages_before, data.messages_after,
+                data.tokens_before, data.tokens_after, data.tokens_saved,
+            )
         self.console.print(title)
 
     def on_runtime_input(self, event):

@@ -1,6 +1,7 @@
 #! /usr/bin/env python3
 # -*- coding: utf-8 -*-
 
+import os
 from pathlib import Path
 from collections import OrderedDict
 from typing import Optional, Dict, Any, List
@@ -18,9 +19,6 @@ class CodeBlock(BaseModel):
     lang: str = Field(title="Block language", min_length=1, strip_whitespace=True)
     code: str = Field(title="Block code", min_length=1)
     path: Optional[str] = Field(title="Block path", default=None)
-    # Task directory this block's relative path is resolved against.  Excluded
-    # from persistence so task.json stays portable; Task binds it on load.
-    base_dir: Optional[str] = Field(default=None, exclude=True)
     version: int = Field(default=1, ge=1, title="Block version")
     deps: Optional[Dict[str, set]] = Field(default_factory=dict, title="Block dependencies")
     co: CodeType | None = Field(default=None, title="Compiled code object", exclude=True)
@@ -57,28 +55,41 @@ class CodeBlock(BaseModel):
         else:
             deps.add(dep_value)
 
+    def matches_file(self) -> bool | None:
+        """Compare save() bytes, or return None if no file can be compared."""
+        if not self.path:
+            return None
+        path = Path(self.path)
+        try:
+            if not path.is_file():
+                return None
+            data = self.code.replace("\n", os.linesep).encode("utf-8")
+            if path.stat().st_size != len(data):
+                return False
+            with path.open("rb") as current:
+                return current.read(len(data) + 1) == data
+        except (OSError, ValueError):
+            # A write-only target may still be saved successfully.
+            return None
+
     def save(self) -> bool:
         """保存代码块到文件"""
         if not self.path:
             return False
 
         try:
-            path = self.abs_path
+            path = Path(self.path)
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(self.code, encoding='utf-8')
         except Exception as e:
-            logger.error(f"Failed to save block {self.name} to {self.path}", error=e)
+            logger.error("Failed to save block {} to {}", self.name, self.path, error=e)
             return False
         return True
 
     @property
     def abs_path(self):
         if self.path:
-            p = Path(self.path)
-            if p.is_absolute():
-                return p
-            base = Path(self.base_dir) if self.base_dir else Path.cwd()
-            return (base / p).absolute()
+            return Path(self.path).absolute()
         return None
 
     def get_lang(self):
@@ -94,13 +105,10 @@ class CodeBlocks(BaseModel):
 
     history: List[CodeBlock] = Field(default_factory=list)
     blocks: Dict[str, CodeBlock] = Field(default_factory=OrderedDict, exclude=True)
-    base_dir: Optional[str] = Field(default=None, exclude=True)
 
     def model_post_init(self, __context: Any):
         self._log = logger.bind(src='CodeBlocks')
         for block in self.history:
-            if block.base_dir is None:
-                block.base_dir = self.base_dir
             self.blocks[block.name] = block
 
     def __len__(self):
@@ -115,18 +123,8 @@ class CodeBlocks(BaseModel):
     def __iter__(self):
         return iter(self.blocks.values())
 
-    def add_block(self, block: CodeBlock, validate: bool = True):
-        """添加代码块"""
-        if block.base_dir is None:
-            block.base_dir = self.base_dir
-        # 处理 block.path
-        if not block.path:
-            # 没有指定 path，使用 name.lang 作为文件名
-            block.path = f"blocks/{block.name}.{block.lang}"
-        elif Path(block.path).parent == Path('.'):
-            # path 没有包含目录，添加 blocks/ 前缀
-            block.path = f"blocks/{block.path}"
-
+    def add_block(self, block: CodeBlock, validate: bool = True) -> bool:
+        """添加代码块，返回是否已保存到文件"""
         if validate:
             old_block = self.blocks.get(block.name)
             if old_block:
@@ -135,13 +133,13 @@ class CodeBlocks(BaseModel):
 
         self.blocks[block.name] = block
         self.history.append(block)
-        block.save()
+        return block.save()
 
-    def add_blocks(self, code_blocks: List[CodeBlock]):
-        """添加代码块"""
-        for block in code_blocks:
-            self.add_block(block)
+    def add_blocks(self, code_blocks: List[CodeBlock]) -> List[bool]:
+        """添加代码块，返回每个代码块是否已保存到文件"""
+        saved = [self.add_block(block) for block in code_blocks]
         self._log.info(f"Added {len(code_blocks)} blocks")
+        return saved
 
     def get(self, block_name: str) -> Optional[CodeBlock]:
         block = self.blocks.get(block_name)

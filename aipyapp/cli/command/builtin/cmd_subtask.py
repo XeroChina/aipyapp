@@ -34,14 +34,18 @@ class SubTaskCommand(ParserCommand):
         total_rounds = 0
         total_input_tokens = 0
         total_output_tokens = 0
+        total_reasoning_tokens = 0
+        total_cache_tokens = 0
         total_elapsed_time = 0
 
         for step in subtask.steps:
             # 直接使用 get_summary()，因为现在应该返回正确的值
             summary = step.get_summary()
             total_rounds += summary['rounds']
-            total_input_tokens += summary['input_tokens']
-            total_output_tokens += summary['output_tokens']
+            total_input_tokens += summary.get('input_tokens', 0)
+            total_output_tokens += summary.get('output_tokens', 0)
+            total_reasoning_tokens += summary.get('reasoning_tokens', 0)
+            total_cache_tokens += summary.get('cache_read_tokens', 0) + summary.get('cache_write_tokens', 0)
             total_elapsed_time += summary['elapsed_time']
 
         return {
@@ -49,6 +53,8 @@ class SubTaskCommand(ParserCommand):
             'input_tokens': total_input_tokens,
             'output_tokens': total_output_tokens,
             'total_tokens': total_input_tokens + total_output_tokens,
+            'reasoning_tokens': total_reasoning_tokens,
+            'cache_tokens': total_cache_tokens,
             'elapsed_time': total_elapsed_time
         }
 
@@ -94,6 +100,14 @@ class SubTaskCommand(ParserCommand):
 
         # 格式化 token 显示
         tokens_text = f"📊 Tokens: ↑{stats['input_tokens']} ↓{stats['output_tokens']} Σ{stats['total_tokens']}"
+        # 展示推理 token 与缓存 token，与 steps 命令保持一致
+        token_extras = ''
+        if stats['cache_tokens']:
+            token_extras += f" cache {stats['cache_tokens']}"
+        if stats['reasoning_tokens']:
+            token_extras += f" reasoning {stats['reasoning_tokens']}"
+        if token_extras:
+            tokens_text += f" [{token_extras.strip()}]"
         if stats['elapsed_time'] > 0:
             tokens_text += f" ({stats['elapsed_time']}s)"
         task_node.add(tokens_text)
@@ -275,7 +289,10 @@ class SubTaskCommand(ParserCommand):
 
         steps_node = tree.add(f"[bold blue]📊 Steps Summary[/bold blue] [dim]({len(subtask.steps)} steps)[/dim]")
 
-        total_tokens = 0
+        total_input_tokens = 0
+        total_output_tokens = 0
+        total_reasoning_tokens = 0
+        total_cache_tokens = 0
         total_rounds = 0
 
         for i, step in enumerate(subtask.steps):
@@ -306,19 +323,43 @@ class SubTaskCommand(ParserCommand):
             else:
                 duration_str = "running"
 
-            # Token counting (simplified)
-            step_tokens = rounds_count * 100  # Rough estimate
-            total_tokens += step_tokens
+            # Token counting (real usage from step summary)
+            summary = step.get_summary()
+            step_input = summary.get('input_tokens', 0)
+            step_output = summary.get('output_tokens', 0)
+            step_total = step_input + step_output
+            step_cache = summary.get('cache_read_tokens', 0) + summary.get('cache_write_tokens', 0)
+            step_reasoning = summary.get('reasoning_tokens', 0)
+            total_input_tokens += step_input
+            total_output_tokens += step_output
+            total_cache_tokens += step_cache
+            total_reasoning_tokens += step_reasoning
 
             step_node = steps_node.add(f"[dim]Step {i}:[/dim] \"{step_instruction}\" [{status_color}]{status}[/{status_color}]")
             step_node.add(f"[dim]    ⏱️ Duration:[/dim] {duration_str}")
             step_node.add(f"[dim]    🔄 Rounds:[/dim] {rounds_count}")
-            step_node.add(f"[dim]    📊 Tokens:[/dim] ~{step_tokens}")
+            _tok = f"↑{step_input} ↓{step_output} Σ{step_total}"
+            _extras = []
+            if step_cache:
+                _extras.append(f"cache {step_cache}")
+            if step_reasoning:
+                _extras.append(f"reasoning {step_reasoning}")
+            if _extras:
+                _tok += " [" + " ".join(_extras) + "]"
+            step_node.add(f"[dim]    📊 Tokens:[/dim] {_tok}")
 
         # Total summary
         summary_node = steps_node.add("[bold]📈 Total[/bold]")
         summary_node.add(f"[dim]    🔄 Total Rounds:[/dim] {total_rounds}")
-        summary_node.add(f"[dim]    📊 Estimated Tokens:[/dim] ~{total_tokens}")
+        _total = f"↑{total_input_tokens} ↓{total_output_tokens} Σ{total_input_tokens + total_output_tokens}"
+        _textras = []
+        if total_cache_tokens:
+            _textras.append(f"cache {total_cache_tokens}")
+        if total_reasoning_tokens:
+            _textras.append(f"reasoning {total_reasoning_tokens}")
+        if _textras:
+            _total += " [" + " ".join(_textras) + "]"
+        summary_node.add(f"[dim]    📊 Total Tokens:[/dim] {_total}")
 
     def _add_hierarchy_info(self, tree, subtask):
         """Add hierarchy information section"""

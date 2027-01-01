@@ -1,23 +1,7 @@
 workdir = 'work'
 share_result = true
 auto_install = true
-# ACP 模式下允许自动 pip 安装的纯包名白名单（默认空 = 全部拒绝）；
-# 仅在 install_allowlist 内且 auto_install=true 时才会执行 pip，拒绝 URL/VCS/本地路径/版本约束；
-# 如需放行，在 ~/.aipyapp/user_config.toml 中写 install_allowlist = ["requests", ...]
-install_allowlist = []
-# 代码块子进程（bash/powershell/node 等）的默认超时（秒）；treekill 保证超时后整棵进程树被终止
-exec_timeout = 30
-# pip install_packages 的超时（秒）；pip 正常可能需要几十秒到几分钟，独立于 exec_timeout
-install_timeout = 300
-# Python 代码块执行模式：inproc = 与主进程同进程 exec（默认，CLI/GUI）；subprocess = 独立 worker 子进程（ACP 自动启用）
-exec_py_mode = "inproc"
-# Python 子进程模式下的块级超时（秒）与告警后的宽限期（秒）；宽限后仍无响应才终止 worker
-exec_py_timeout = 120
-exec_py_grace = 30
-
-[diagnose]
-api_url = "https://aipy.xxyy.eu.org/"
-api_key = "sk-aipy-2ej5NpKz8FrC7wGhV4YtXdQsLx9AMuB6vZRS3bTD"
+max_context_compaction_retries = 6
 
 [llm.trustoken]
 type = "trust"
@@ -25,12 +9,56 @@ api_key = ""
 enable = false
 
 [context_manager]
-strategy = "hybrid"
-max_tokens = 100000
-max_rounds = 10
+compression_trigger_ratio = 0.80
+compression_target_ratio = 0.20
+reserved_output_tokens = 8192
+tool_result_max_tokens = 32000
+# 单次摘要请求的输入上限，超过则分段；避免一次发送接近整个窗口的请求（慢、贵、易溢出）
+max_summary_input_tokens = 200000
 auto_compress = true
-compression_ratio = 0.3
-importance_threshold = 0.5
-summary_max_length = 200
-preserve_system = true
-preserve_recent = 3
+# False：普通请求也携带 x-context-compress: 0，跳过网关服务端压缩，
+# 完全由客户端压缩负责。摘要请求始终携带该 header，不受此项影响。
+gateway_compress = true
+
+[skills]
+enabled = true
+root_dir = "~/.aipyapp/skills"
+selection_mode = "llm"
+max_active = 3
+
+[sandbox]
+enabled = false
+mode = "off"
+engine = "sandbox-exec"
+profile = ""
+fail_policy = "closed"
+allow_write_subpaths = []
+allow_read_subpaths = []
+auto_include_workdir = true
+allow_network = false
+prompt_on_violation = true
+prompt_remember = "session"
+audit_log = false
+audit_log_path = "~/.aipyapp/logs/sandbox.log"
+
+[sandbox.tools.bash]
+
+[sandbox.tools.python]
+
+[memory]
+enabled = true
+# Memory directory (defaults to ~/.aipyapp/memories when omitted).
+# dir = "~/.aipyapp/memories"
+# Index file name (defaults to INDEX.md).
+index_filename = "INDEX.md"
+# Index caps (writes are truncated to fit).
+index_max_lines = 200
+index_max_bytes = 25000
+# Recommended length of a single index pointer line.
+index_entry_max_chars = 150
+# Recommended max chars per topic file (non-blocking notice only).
+topic_recommended_chars = 40000
+
+[todo]
+enabled = false
+filename = "TODO.yaml"

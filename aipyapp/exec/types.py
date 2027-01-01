@@ -5,6 +5,13 @@ from pydantic import BaseModel, Field, model_serializer, SerializationInfo
 
 class ExecResult(BaseModel):
     """Result of the execution of a block."""
+    state: str | None = Field(default=None, description='Execution state')
+    job_id: str | None = Field(default=None, description='Background execution job ID')
+    terminal_output: str | None = Field(
+        default=None,
+        description='Current terminal output, limited to the first and last 40 lines',
+    )
+    output_path: str | None = Field(default=None, description='Full terminal output file path')
     stdout: str | None = Field(default=None, description='Standard output')
     stderr: str | None = Field(default=None, description='Standard error')
     errstr: str | None = Field(default=None, description='Error string')
@@ -21,7 +28,7 @@ class ExecResult(BaseModel):
 
     # Which fields to truncate at serialization time
     _serialize_truncate_fields: ClassVar[tuple[str, ...]] = (
-        'stdout', 'stderr', 'errstr', 'traceback'
+        'terminal_output', 'stdout', 'stderr', 'errstr', 'traceback'
     )
 
     @staticmethod
@@ -70,10 +77,6 @@ class PythonResult(ExecResult):
     states: Dict[str, Any] | None = Field(
         default=None,
         description='States of the execution',
-    )
-    feedback: str | None = Field(
-        default=None,
-        description='Static code analysis feedback for the LLM (auto-fixes / risk warnings)',
     )
 
     def has_error(self) -> bool:

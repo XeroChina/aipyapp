@@ -1,4 +1,5 @@
 import sys
+import os
 import re
 import io
 import datetime
@@ -29,7 +30,8 @@ def init_config_dir():
     """
     获取平台相关的配置目录，并确保目录存在
     """
-    config_dir = Path.home() / f".{__PACKAGE_NAME__}"
+    config_dir_env = os.getenv("AIPYAPP_CONFIG_DIR", "").strip()
+    config_dir = Path(config_dir_env) if config_dir_env else Path.home() / f".{__PACKAGE_NAME__}"
     # 确保目录存在
     try:
         config_dir.mkdir(parents=True, exist_ok=True)

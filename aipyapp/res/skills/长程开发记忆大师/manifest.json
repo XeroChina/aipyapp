@@ -1,0 +1,14 @@
+{
+  "name": "planning-with-files",
+  "display_name": "长程开发记忆大师",
+  "version": "0.0.2",
+  "description": "使用持久的Markdown文件作为你的任务长程记忆，减少上下文压缩导致的反复修改、任务跑偏等问题。",
+  "homepage": "",
+  "keywords": [
+    "skills",
+    "官方精选",
+    "🔥编程专区",
+    "conversation-tool"
+  ],
+  "update_at": 1779944375496
+}

@@ -16,6 +16,7 @@ from rich.console import Console
 from aipyapp.display import RichDisplayPlugin
 from live_display import LiveDisplay
 from aipyapp import T
+from aipyapp.aipy.tools import ToolName
 
 def restore_output(func):
     @wraps(func)
@@ -42,7 +43,9 @@ class DisplayClassic(RichDisplayPlugin):
 
     def _get_title(self, title: str, *args, style: str = "info", prefix: str = "\n"):
         text = Text(f"{prefix}● {title}".format(*args), style=style)
-        text.highlight_words(args, style="bold white")
+        words = [str(a) for a in args if a is not None and str(a)]
+        if words:
+            text.highlight_words(words, style="bold white")
         return text
 
     def on_exception(self, event):
@@ -121,10 +124,10 @@ class DisplayClassic(RichDisplayPlugin):
 
     def on_stream(self, event):
         """LLM 流式响应事件处理"""
-        lines = event.typed_event.lines
+        chunk = event.typed_event.chunk
         reason = event.typed_event.reason
         if self.live_display:
-            self.live_display.update_display(lines, reason=reason)
+            self.live_display.update_display(chunk, reason=reason)
 
     @staticmethod
     def convert_front_matter(md_text: str) -> str:
@@ -217,14 +220,16 @@ class DisplayClassic(RichDisplayPlugin):
             sub_tree = tree.add(T('Tool Calls'))
             for tool_call in response.tool_calls:
                 tool_name = tool_call.name
-                if tool_name == tool_name.EXEC:
-                    sub_tree.add(f"{T('Exec')}: {tool_call.arguments.name}")
-                elif tool_name == tool_name.EDIT:
-                    sub_tree.add(f"{T('Edit')}: {tool_call.arguments.name}")
-                elif tool_name == tool_name.SUBTASK:
-                    sub_tree.add(f"{T('SubTask')}: {tool_call.arguments.instruction[:50]}...")
+                args = tool_call.arguments
+                if not isinstance(args, dict):
+                    args = args.model_dump() if hasattr(args, 'model_dump') else {}
+                if tool_name == ToolName.EDIT:
+                    sub_tree.add(f"{T('Edit')}: {args.get('name', '')}")
+                elif tool_name == ToolName.SUBTASK:
+                    instruction = str(args.get('instruction', ''))
+                    sub_tree.add(f"{T('SubTask')}: {instruction[:50]}...")
                 else:
-                    sub_tree.add(f"{tool_call.tool_name}: {tool_call.arguments}")
+                    sub_tree.add(f"{tool_call.tool_name}: {args}")
             
         errors = response.errors
         if errors:
@@ -343,6 +348,8 @@ class DisplayClassic(RichDisplayPlugin):
     def on_tool_call_started(self, event):
         """工具调用开始事件处理"""
         tool_call = event.typed_event.tool_call
+        if tool_call.tool_name == 'Finish':
+            return
         title = self._get_title(T("Start calling tool {}"), tool_call.tool_name)
         tree = Tree(title)
         args_tree = self._format_tool_args(tool_call.arguments)
@@ -353,11 +360,30 @@ class DisplayClassic(RichDisplayPlugin):
         """MCP 工具调用结果事件处理"""
         typed_event = event.typed_event
         result = typed_event.result
+        if result.tool_name == 'Finish':
+            return
         title = self._get_title(T("Tool call result {}"), result.tool_name)
         tree = Tree(title)
         json_result = result.result.model_dump_json(indent=2, exclude_none=True)
         tree.add(Syntax(json_result, "json", word_wrap=True))
         self.console.print(tree)
+
+    def on_final_response_submitted(self, event):
+        """LLM 提交最终回复事件处理"""
+        status = getattr(event.typed_event, 'status', 'success')
+        deliverables = getattr(event.typed_event, 'deliverables', None)
+
+        if status == 'success':
+            self.console.print(self._get_title(T("Task completed"), style="success"))
+        else:
+            self.console.print(self._get_title(T("Task failed"), style="error"))
+
+        if deliverables:
+            from rich.tree import Tree
+            tree = Tree(self._get_title(T("Deliverables")))
+            for file_path in deliverables:
+                tree.add(f"📄 {file_path}")
+            self.console.print(tree)
 
     def on_step_completed(self, event):
         """任务总结事件处理"""
@@ -391,23 +417,6 @@ class DisplayClassic(RichDisplayPlugin):
         tree.add(f"{T('Summary')}: {summary}")
         self.console.print(tree)
 
-    def on_step_cleanup_completed(self, event):
-        """Step清理完成事件处理"""
-        typed_event = event.typed_event
-        cleaned_messages = typed_event.cleaned_messages
-        remaining_messages = typed_event.remaining_messages
-        tokens_saved = typed_event.tokens_saved
-        tokens_remaining = typed_event.tokens_remaining
-        
-        title = self._get_title(T("Context cleanup completed"), style="dim cyan")
-        tree = Tree(title)
-        tree.add(f'🧹 {T("Cleaned {} messages", cleaned_messages)}')
-        tree.add(f'📝 {T("{} messages remaining", remaining_messages)}')
-        tree.add(f'🔥 {T("Saved {} tokens", tokens_saved)}')
-        tree.add(f'📊 {T("{} tokens remaining", tokens_remaining)}')
-        tree.add(f'📉 {T("Context optimized for better performance")}')
-        self.console.print(tree)
-
     def on_upload_result(self, event):
         """云端上传结果事件处理"""
         status_code = event.typed_event.status_code
@@ -436,6 +445,26 @@ class DisplayClassic(RichDisplayPlugin):
         message = event.typed_event.message
         status = event.typed_event.status or 'info'
         title = self._get_title(message, style=status)
+        self.console.print(title)
+
+    def on_context_compaction_started(self, event):
+        """上下文压缩开始事件处理"""
+        title = self._get_title(T("Compacting context..."))
+        self.console.print(title)
+
+    def on_context_compaction_completed(self, event):
+        """上下文压缩结束事件处理"""
+        data = event.typed_event
+        if not data.success:
+            title = self._get_title(T("Context compaction failed: {}"), data.error, style="error")
+        elif not data.changed:
+            title = self._get_title(T("Context compaction skipped: nothing to summarize"))
+        else:
+            title = self._get_title(
+                T("Context compacted: {}→{} messages, {}→{} tokens, saved {} tokens"),
+                data.messages_before, data.messages_after,
+                data.tokens_before, data.tokens_after, data.tokens_saved,
+            )
         self.console.print(title)
 
     def on_runtime_input(self, event):

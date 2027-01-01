@@ -1,0 +1,12 @@
+{
+  "name": "Excel高效分析",
+  "display_name": "Excel高效分析",
+  "version": "0.0.1",
+  "description": "使用DuckDB数据库快速进行excel数据分析，适用于大文件高效分析任务",
+  "homepage": "",
+  "keywords": [
+    "skills",
+    "官方精选"
+  ],
+  "update_at": 1779944365786
+}

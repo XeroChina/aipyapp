@@ -9,7 +9,7 @@ from .types import InstanceTrackerMixin
 
 class ChatMessage(InstanceTrackerMixin, BaseModel):
     id: str
-    message: Union[AIMessage, UserMessage, SystemMessage, ErrorMessage, ToolMessage] = Field(exclude=True, default=None)
+    message: Union[AIMessage, UserMessage, SystemMessage, ErrorMessage, ToolMessage] = Field(default=None)
 
     def __hash__(self):
         return hash(self.id)
@@ -66,6 +66,10 @@ class MessageStorage(BaseModel):
 
     def get(self, id: str) -> Optional[Union[AIMessage, UserMessage, SystemMessage, ErrorMessage, ToolMessage]]:
         return self.messages.get(id)
+
+    def discard(self, id: str) -> bool:
+        """Remove a stored message by id if present."""
+        return self.messages.pop(id, None) is not None
 
 
 class ChatMessages(BaseModel):

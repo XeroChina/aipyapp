@@ -19,10 +19,26 @@ class RichDisplayPlugin(DisplayPlugin):
         if self.console.record:
             self.console.save_html(path, clear=clear, code_format=code_format)
 
-    def _format_tool_args(self, args_model, max_len: int = 128) -> Tree:
+    @staticmethod
+    def _args_to_dict(args) -> dict:
+        """Normalize tool call arguments into a plain dict for display.
+
+        Tool calls carry raw JSON arguments (``ToolCall.arguments`` is ``Any``
+        since the tool-system refactor), while some callers may still pass a
+        validated pydantic Args model. This helper accepts both.
+        """
+        if args is None:
+            return {}
+        if isinstance(args, dict):
+            return args
+        if hasattr(args, "model_dump"):
+            return args.model_dump(exclude_none=True, exclude_defaults=True)
+        return {"arguments": args}
+
+    def _format_tool_args(self, args, max_len: int = 128) -> Tree:
         """Format tool arguments for display"""
 
-        args_dict = args_model.model_dump(exclude_none=True, exclude_defaults=True)
+        args_dict = self._args_to_dict(args)
         tree = Tree(T("Parameter"))
 
         if not args_dict:

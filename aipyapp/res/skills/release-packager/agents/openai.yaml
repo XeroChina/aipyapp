@@ -1,0 +1,4 @@
+interface:
+  display_name: "Release Packager"
+  short_description: "Build and package runnable delivery artifacts."
+  default_prompt: "Package the software project into runnable delivery artifacts, document the build commands, artifact paths, run instructions, and delivery limitations."

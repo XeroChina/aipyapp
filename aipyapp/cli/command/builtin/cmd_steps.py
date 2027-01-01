@@ -19,10 +19,6 @@ class StepsCommand(ParserCommand):
 
     def add_subcommands(self, subparsers):
         subparsers.add_parser('list', help=T('List task steps'))
-        parser = subparsers.add_parser('clear', help=T('Clear step context'))
-        parser.add_argument('index', type=int, nargs='?', default=-1, help=T('Index of the step to clear (default: last step)'))
-        parser = subparsers.add_parser('compact', help=T('Smart compact step rounds'))
-        parser.add_argument('index', type=int, nargs='?', default=-1, help=T('Index of the step to compact (default: last step)'))
         parser = subparsers.add_parser('delete', help=T('Delete task steps'))
         parser.add_argument('index', type=int, help=T('Index of the task step to delete'))
         parser = subparsers.add_parser('show', help=T('Show rounds in a step'))
@@ -50,91 +46,6 @@ class StepsCommand(ParserCommand):
             rows.append([i, step['title'] or step['instruction'][:32], len(step['rounds']), start_time_s, end_time_s])
         table = row2table(rows, title=T('Task Steps'), headers=[T('Index'), T('Title'), T('Rounds'), T('Start Time'), T('End Time')])
         ctx.console.print(table)
-
-    def cmd_clear(self, args, ctx):
-        """清理指定Step的上下文"""
-        task = ctx.task
-        if not task.steps:
-            ctx.console.print(T("No task steps found"))
-            return False
-
-        # 确定要清理的step索引
-        if args.index == -1:
-            step_index = len(task.steps) - 1  # 最后一个step
-        else:
-            step_index = args.index
-
-        if step_index < 0 or step_index >= len(task.steps):
-            ctx.console.print(T(f"Invalid step index: {step_index}"))
-            return False
-
-        step = task.steps[step_index]
-        step_title = step.data.title or step.data.instruction[:50]
-
-        try:
-            # 调用Step的cleanup方法
-            cleaned_count, remaining_messages, tokens_saved, tokens_remaining = step.cleanup()
-
-            # 显示清理结果
-            ctx.console.print(f"[green]✅ Step {step_index} context cleared[/green]")
-            ctx.console.print(f"[dim]Step:[/dim] {step_title}")
-            ctx.console.print(f"[dim]🧹 Cleaned messages:[/dim] {cleaned_count}")
-            ctx.console.print(f"[dim]📝 Remaining messages:[/dim] {remaining_messages}")
-            ctx.console.print(f"[dim]🔥 Tokens saved:[/dim] {tokens_saved}")
-            ctx.console.print(f"[dim]📊 Tokens remaining:[/dim] {tokens_remaining}")
-
-            if cleaned_count > 0:
-                ctx.console.print(f"[dim]💡 Use 'step show {step_index}' to see which rounds were deleted[/dim]")
-
-            return True
-
-        except Exception as e:
-            ctx.console.print(f"[red]❌ Failed to clear step context: {e}[/red]")
-            return False
-
-    def cmd_compact(self, args, ctx):
-        """智能压缩指定Step的Round"""
-        task = ctx.task
-        if not task.steps:
-            ctx.console.print(T("No task steps found"))
-            return False
-
-        # 确定要压缩的step索引
-        if args.index == -1:
-            step_index = len(task.steps) - 1  # 最后一个step
-        else:
-            step_index = args.index
-
-        if step_index < 0 or step_index >= len(task.steps):
-            ctx.console.print(T(f"Invalid step index: {step_index}"))
-            return False
-
-        step = task.steps[step_index]
-        step_title = step.data.title or step.data.instruction[:50]
-
-        try:
-            # 调用Step的compact方法
-            cleaned_count, remaining_messages, tokens_saved, tokens_remaining = step.compact()
-
-            # 显示压缩结果
-            ctx.console.print(f"[green]✅ Step {step_index} context compacted[/green]")
-            ctx.console.print(f"[dim]Step:[/dim] {step_title}")
-            ctx.console.print(f"[dim]🧹 Compacted messages:[/dim] {cleaned_count}")
-            ctx.console.print(f"[dim]📝 Remaining messages:[/dim] {remaining_messages}")
-            ctx.console.print(f"[dim]🔥 Tokens saved:[/dim] {tokens_saved}")
-            ctx.console.print(f"[dim]📊 Tokens remaining:[/dim] {tokens_remaining}")
-
-            if cleaned_count > 0:
-                ctx.console.print(f"[dim]💡 Use 'step show {step_index}' to see which rounds were compacted[/dim]")
-                ctx.console.print("[dim]💡 Only failed/error rounds were deleted, preserving important context[/dim]")
-            else:
-                ctx.console.print("[dim]💡 No rounds were compacted - all rounds are important or already cleaned[/dim]")
-
-            return True
-
-        except Exception as e:
-            ctx.console.print(f"[red]❌ Failed to compact step context: {e}[/red]")
-            return False
 
     def cmd_delete(self, args, ctx):
         """删除指定Step并清理其上下文"""
@@ -216,6 +127,8 @@ class StepsCommand(ParserCommand):
             total_input_tokens = 0
             total_output_tokens = 0
             total_all_tokens = 0
+            total_reasoning_tokens = 0
+            total_cache_tokens = 0
             rounds_with_tokens = 0
 
             for round in step_data.rounds:
@@ -224,14 +137,21 @@ class StepsCommand(ParserCommand):
                     total_input_tokens += usage.get('input_tokens', 0)
                     total_output_tokens += usage.get('output_tokens', 0)
                     total_all_tokens += usage.get('total_tokens', 0)
+                    total_reasoning_tokens += usage.get('reasoning_tokens', 0)
+                    total_cache_tokens += usage.get('cache_read_tokens', 0) + usage.get('cache_write_tokens', 0)
                     rounds_with_tokens += 1
 
             rounds_branch = tree.add(f"[bold]🔄 Rounds ({len(step_data.rounds)})[/bold]")
-            stats_node = rounds_branch.add(f"[dim]📈 Context: {active_rounds} active, {deleted_rounds} deleted[/dim]")
+            rounds_branch.add(f"[dim]📈 Context: {active_rounds} active, {deleted_rounds} deleted[/dim]")
 
             # 添加 token 统计信息
             if rounds_with_tokens > 0:
-                token_stats_node = rounds_branch.add(f"[dim]📊 Tokens: ↑{total_input_tokens} ↓{total_output_tokens} Σ{total_all_tokens} ({rounds_with_tokens} rounds)[/dim]")
+                extras = ""
+                if total_cache_tokens:
+                    extras += f" cache {total_cache_tokens}"
+                if total_reasoning_tokens:
+                    extras += f" reasoning {total_reasoning_tokens}"
+                rounds_branch.add(f"[dim]📊 Tokens: ↑{total_input_tokens} ↓{total_output_tokens} Σ{total_all_tokens} ({rounds_with_tokens} rounds){extras}[/dim]")
 
             # 显示每个Round
             for i, round in enumerate(step_data.rounds):

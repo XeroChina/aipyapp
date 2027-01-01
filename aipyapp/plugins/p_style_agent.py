@@ -127,7 +127,7 @@ class DisplayAgent(RichDisplayPlugin):
         """流式响应"""
         self._add_message('stream', {
             'llm': event.typed_event.llm,
-            'lines': event.typed_event.lines,
+            'chunk': event.typed_event.chunk,
             'reason': event.typed_event.reason
         })
 
@@ -140,10 +140,25 @@ class DisplayAgent(RichDisplayPlugin):
     def on_tool_call_completed(self, event: TypedEvent):
         """MCP工具调用结果"""
         result = event.typed_event.result
+        if result.tool_name == 'Finish':
+            return
         self._add_message('tool_call_completed', {
             'tool_name': result.tool_name if hasattr(result, 'tool_name') else 'unknown',
             'result': result.result if hasattr(result, 'result') else result
         })
+
+    def on_final_response_submitted(self, event: TypedEvent):
+        """LLM 提交最终回复"""
+        status = event.typed_event.status if hasattr(event.typed_event, 'status') else 'success'
+        deliverables = event.typed_event.deliverables if hasattr(event.typed_event, 'deliverables') else None
+
+        self._add_message('final_response', {
+            'status': status,
+            'deliverables': deliverables
+        })
+        self.captured_data['metadata']['task_status'] = status
+        if deliverables:
+            self.captured_data['metadata']['deliverables'] = deliverables
 
     def on_upload_result(self, event: TypedEvent):
         """云端上传结果"""
@@ -201,7 +216,9 @@ class DisplayAgent(RichDisplayPlugin):
     def on_tool_call_started(self, event: TypedEvent):
         """MCP工具调用"""
         tool_call = event.typed_event.tool_call
+        if tool_call.tool_name == 'Finish':
+            return
         self._add_message('tool_call_started', {
             'tool_name': tool_call.tool_name if hasattr(tool_call, 'tool_name') else 'unknown',
-            'arguments': tool_call.arguments.model_dump() if hasattr(tool_call, 'arguments') else {}
+            'arguments': self._args_to_dict(tool_call.arguments)
         })

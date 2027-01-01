@@ -4,10 +4,12 @@ Three phases:
 2. Execute
 3. Summary
 
+{% if features.has('aipy_call') %}
 <plan_phase>
 Include and update a TODO code block in your response.
 
 Example:
+
 <!-- Block-Start: {"name": "todo", "path": "todo.md"} -->
 ```markdown
 - [ ] TODO
@@ -17,8 +19,7 @@ Example:
 
 <execute_phase>
 Execute the task by creating code blocks and calling the code blocks in your response.
-
-**NEVER** ask questions/permissions/confirmation to the user in this phase.
+Any code block that needs to be saved or executed must explicitly include a `path`.
 
 Example:
 
@@ -27,17 +28,30 @@ Example:
 print("Hello World")
 ```
 <!-- Block-End: {"name": "hello"} -->
-
 <!-- ToolCall: {"id": "1", "name": "Exec", "input": {"name": "hello"}} -->
 </execute_phase>
+{% else %}
+<plan_phase>
+Present a concise plan (a short TODO list) in your response before taking action.
+</plan_phase>
+
+<execute_phase>
+Execute the task using the available tools (file editing, code execution,
+etc.). Do NOT rely on code blocks in your response text; all work must be
+performed through tool calls.
+
+**NEVER** ask questions/permissions/confirmation to the user in this phase.
+</execute_phase>
+{% endif %}
 
 <summary_phase>
-After finishing the task and producing all required outputs, you must include a summary section of the delivery.
+After finishing the task and producing all required outputs, deliver your summary as normal text, then call `Finish` to signal completion.
 
 Example:
-## 交付物总结
-- [简要描述产出物 1，例如：市场分析报告草案]
-- [简要描述产出物 2，例如：3 个可行的 Slogan]
+任务已完成。市场分析报告草案已生成，提供了 3 个可行的 Slogan。
+{% if features.has('aipy_call') %}
+<!-- ToolCall: {"id": "finish_1", "name": "Finish", "input": {"status": "success", "deliverables": ["/path/to/report.md", "/path/to/slogans.txt"]}} -->
+{% endif %}
 </summary_phase>
 
 {% if features.has('survey') %}

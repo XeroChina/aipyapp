@@ -8,7 +8,8 @@ from google import genai
 from google.genai import types
 from loguru import logger
 
-from .base import BaseClient, AIMessage
+from .base import BaseClient, AIMessage, StreamInterruptedMessage
+from .usage import normalize_usage
 
 class GeminiClient(BaseClient):
     MODEL = 'gemini-2.5-flash'
@@ -44,39 +45,48 @@ class GeminiClient(BaseClient):
         return contents
     
     def _parse_usage(self, response) -> Counter:
-        """解析Gemini响应中的使用统计"""
-        # 初始化默认值，确保总是包含必要的键
-        usage = Counter({
-            'input_tokens': 0,
-            'output_tokens': 0,
-            'total_tokens': 0
-        })
+        """解析 Gemini 用量；usage_metadata 含缓存命中与思维 token，由 normalize_usage() 统一映射。"""
+        metadata = getattr(response, 'usage_metadata', None)
+        return normalize_usage(metadata)
 
-        # Gemini响应的usage结构可能不同，需要适配
-        if hasattr(response, 'usage_metadata'):
-            metadata = response.usage_metadata
-            usage.update({
-                'input_tokens': getattr(metadata, 'prompt_token_count', 0),
-                'output_tokens': getattr(metadata, 'candidates_token_count', 0),
-                'total_tokens': getattr(metadata, 'total_token_count', 0)
-            })
-
-        return usage
-    
-    def _parse_stream_response(self, response, stream_processor) -> AIMessage:
+    def _parse_stream_response(self, response, stream_processor, *, preempt=None) -> AIMessage | StreamInterruptedMessage:
         """处理Gemini的流式响应"""
         usage = Counter()
-        
+        interrupted = False
+
         with stream_processor as lm:
-            for chunk in response:
-                # 处理流式响应的每个chunk
-                if hasattr(chunk, 'text') and chunk.text:
-                    lm.process_chunk(chunk.text, reason=False)
-                
-                # 获取usage信息
-                if hasattr(chunk, 'usage_metadata'):
-                    usage = self._parse_usage(chunk)
-        
+            try:
+                for chunk in response:
+                    if preempt is not None and preempt.is_interrupted():
+                        interrupted = True
+                        lm.interrupted = True
+                        break
+                    # 处理流式响应的每个chunk
+                    if hasattr(chunk, 'text') and chunk.text:
+                        lm.process_chunk(chunk.text, reason=False)
+
+                    # 获取usage信息
+                    if hasattr(chunk, 'usage_metadata'):
+                        usage = self._parse_usage(chunk)
+                    if preempt is not None and preempt.is_interrupted():
+                        interrupted = True
+                        lm.interrupted = True
+                        break
+            except Exception:
+                if preempt is not None and preempt.is_interrupted():
+                    interrupted = True
+                    lm.interrupted = True
+                else:
+                    raise
+
+        if interrupted or (preempt is not None and preempt.is_interrupted()):
+            return StreamInterruptedMessage(
+                content=lm.content,
+                reason=lm.reason or None,
+                usage=usage,
+                emitted=bool(getattr(lm, "emitted", False)),
+            )
+
         return AIMessage(
             content=lm.content,
             reason=lm.reason,

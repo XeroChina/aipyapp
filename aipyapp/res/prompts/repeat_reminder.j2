@@ -1,0 +1,19 @@
+<repeat_call_reminder>
+{% if calls | length == 1 and not calls[0].preview %}
+你很可能进行了重复调用。你已多次使用相同参数调用 `{{ calls[0].name | e }}`。如果正在等待状态变化，可以按需继续轮询。否则请利用已有结果推进任务，或尝试其他方法。任务完成后请调用 `Finish`。
+{% else %}
+{% if strong %}
+你很可能陷入了重复执行的循环。请重新核对用户的原始需求和当前进度。
+{% else %}
+你很可能进行了重复调用。请检查之前的执行结果，确认是否有必要重复操作。
+{% endif %}
+{% for call in calls %}
+- `{{ call.name | e }}`：本步骤累计 {{ call.count }} 次。{{ "最近一次的参数预览：" ~ call.preview if call.preview else "" }}
+{% endfor %}
+{% if strong %}
+除非正在等待状态变化、需要继续轮询，否则请停止重复相同的调用，改用其他方案。任务完成后请立即调用 `Finish`。如果遇到无法解决的问题，请如实说明原因。
+{% else %}
+如果正在等待状态变化，可以按需继续轮询。如果没有新的进展，请尝试其他方法或修改调用参数。任务完成后请调用 `Finish`。
+{% endif %}
+{% endif %}
+</repeat_call_reminder>

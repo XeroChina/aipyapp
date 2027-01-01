@@ -13,7 +13,9 @@
 {% endif %}
 
 <constraints>
-- File creation path: current_directory
+- Private working files may be created under current_directory.
+- Files that need to be reused by parent or sibling subtasks should be written under the absolute shared directory shown in the context.
+- When returning reusable artifact paths, prefer absolute paths under the shared directory.
 {% if gui %}
 - DO NOT use plt.show to display picture because I'm using the Agg backend. Save pictures with plt.savefig() and display them with utils.display().
 {% endif %}

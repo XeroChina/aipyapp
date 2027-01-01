@@ -2,10 +2,14 @@
 # -*- coding: utf-8 -*-
 
 from __future__ import annotations
+import builtins
+import os
 import sys
 import json
 import traceback
 from io import StringIO
+import threading
+import socket
 from typing import TYPE_CHECKING
 
 from loguru import logger
@@ -13,10 +17,10 @@ from loguru import logger
 if TYPE_CHECKING:
     from aipyapp.aipy import CodeBlock
 
+from ..session_env import in_process_scope
 from ..types import PythonResult
 from .mod_dict import DictModuleImporter
-from .code_analyzer import fix_and_compile, get_feedback
-from .ipc import PythonWorkerClient
+from .code_analyzer import fix_and_compile
 
 INIT_IMPORTS = """
 import os
@@ -49,15 +53,210 @@ def diff_dicts(dict1, dict2):
             pass
     return diff
 
+class ThreadBoundStreamProxy:
+    """Route stdio only for the current execution thread."""
+
+    def __init__(self, fallback):
+        self.fallback = fallback
+        self._local = threading.local()
+
+    def bind(self, stream):
+        self._local.stream = stream
+
+    def unbind(self):
+        self._local.stream = None
+
+    @property
+    def stream(self):
+        return getattr(self._local, "stream", None) or self.fallback
+
+    def write(self, data):
+        return self.stream.write(data)
+
+    def flush(self):
+        return self.stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+
+_STREAM_PROXY_LOCK = threading.Lock()
+
+
+def bind_thread_stream(name, stream):
+    with _STREAM_PROXY_LOCK:
+        current = getattr(sys, name)
+        if isinstance(current, ThreadBoundStreamProxy):
+            proxy = current
+        else:
+            proxy = ThreadBoundStreamProxy(current)
+            setattr(sys, name, proxy)
+    proxy.bind(stream)
+    return proxy
+
+
+class TaskLogStream:
+    def __init__(self, capture, log, terminal_stream=None):
+        self.capture = capture
+        self.log = log
+        self.terminal_stream = terminal_stream
+        self._pending = ""
+
+    def write(self, data):
+        self.capture.write(data)
+        if self.terminal_stream is not None:
+            self.terminal_stream.write(data)
+        self._pending += data
+
+        while "\n" in self._pending:
+            line, self._pending = self._pending.split("\n", 1)
+            text = line.rstrip("\r")
+            if text:
+                self.log(text)
+
+        return len(data)
+
+    def flush(self):
+        if self.terminal_stream is not None:
+            self.terminal_stream.flush()
+        text = self._pending.rstrip("\r\n")
+        if text:
+            self.log(text)
+        self._pending = ""
+
+    def writelines(self, lines):
+        for line in lines:
+            self.write(line)
+
+    @property
+    def encoding(self):
+        return "utf-8"
+
+    def isatty(self):
+        return False
+
+
+class BlockedStdin:
+    message = 'Reading from stdin is disabled in Python code blocks'
+
+    def _raise(self, *args, **kwargs):
+        raise RuntimeError(self.message)
+
+    read = _raise
+    readline = _raise
+    readlines = _raise
+    __next__ = _raise
+    fileno = _raise
+
+    def __iter__(self):
+        return self
+
+    def readable(self):
+        return True
+
+    @property
+    def encoding(self):
+        return getattr(sys.__stdin__, 'encoding', None)
+
+    @property
+    def errors(self):
+        return getattr(sys.__stdin__, 'errors', None)
+
+    @property
+    def buffer(self):
+        return self
+
+
+def blocked_input(prompt: str = '') -> str:
+    raise RuntimeError(BlockedStdin.message)
+
+
+class BlockedProcessExit(RuntimeError):
+    pass
+
+
+class ExecutionCancelled(BaseException):
+    pass
+
+
+def format_process_exit_call(name, args=None, kwargs=None):
+    args = args or ()
+    kwargs = kwargs or {}
+
+    values = []
+    if args:
+        values.append(repr(args[0]))
+    elif 'code' in kwargs:
+        values.append(f"code={kwargs['code']!r}")
+
+    return f"{name}({', '.join(values)})"
+
+
+class ProcessExitGuard:
+    message = 'Process exit is disabled in Python code blocks'
+
+    def __init__(self):
+        self._restore = []
+
+    def __enter__(self):
+        self._replace(sys, 'exit', self._blocked('sys.exit'))
+        self._replace(builtins, 'exit', self._blocked('exit'))
+        self._replace(builtins, 'quit', self._blocked('quit'))
+
+        self._replace(os, '_exit', self._blocked('os._exit'))
+        self._replace(os, 'abort', self._blocked('os.abort'))
+        for name in (
+            'execl',
+            'execle',
+            'execlp',
+            'execlpe',
+            'execv',
+            'execve',
+            'execvp',
+            'execvpe',
+        ):
+            self._replace(os, name, self._blocked(f'os.{name}'))
+
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        for obj, name, original in reversed(self._restore):
+            setattr(obj, name, original)
+        self._restore.clear()
+        return False
+
+    def _replace(self, obj, name, value):
+        if not hasattr(obj, name):
+            return
+
+        self._restore.append((obj, name, getattr(obj, name)))
+        setattr(obj, name, value)
+
+    def _blocked(self, name):
+        def raise_blocked_exit(*args, **kwargs):
+            call = format_process_exit_call(name, args, kwargs)
+            raise BlockedProcessExit(f'{self.message}: {call}')
+
+        return raise_blocked_exit
+
+
+def format_system_exit(e: SystemExit):
+    call = format_process_exit_call('SystemExit', (e.code,))
+    return f'{ProcessExitGuard.message}: {call}'
+
+
 class PythonExecutor():
     name = 'python'
 
-    def __init__(self, runtime, settings=None):
+    def __init__(self, runtime):
         self.runtime = runtime
-        self.settings = settings
+        self.session_env = {}  # 该任务的会话参数，由 BlockExecutor 注入（同一个 dict）
         self.log = logger.bind(src='PythonExecutor')
-        self._globals = {'__name__': '__main__', 'input': self.runtime.input}
+        self._globals = {'__name__': '__main__', 'input': blocked_input}
         self.block_importer = DictModuleImporter()
+        self.blocked_stdin = BlockedStdin()
+        self._server_resources = {}
+        self._server_resources_lock = threading.Lock()
         exec(INIT_IMPORTS, self._globals)
 
     def __repr__(self):
@@ -67,79 +266,83 @@ class PythonExecutor():
     def globals(self):
         return self._globals
 
-    def _prepare(self, block: CodeBlock):
-        """Compile (with auto-fixes); return ``(error_result, feedback)``.
-
-        Shared by the in-process and subprocess executors so both paths see the
-        same syntax handling, auto-fixes and static-analysis feedback.
-        """
+    def __call__(
+        self,
+        block: CodeBlock,
+        *,
+        terminal_stream=None,
+        cancel_event=None,
+    ) -> PythonResult:
         result = PythonResult()
 
         try:
-            issues = fix_and_compile(block)
+            fix_and_compile(block)
         except SyntaxError as e:
             result.errstr = f"Syntax error: {str(e)}"
             result.traceback = traceback.format_exc()
-            return result, None
-
-        if issues and issues.issues:
-            syntax_errors = [i for i in issues.issues if i.issue_type == 'syntax_error']
-            if syntax_errors or block.co is None:
-                # cannot execute without compiled code: report as an error and
-                # skip the analysis feedback (nothing ran)
-                result.errstr = (
-                    syntax_errors[0].message if syntax_errors else 'Syntax error: block could not be compiled'
-                )
-                return result, None
-            # Static-analysis feedback (auto-fixes + risk warnings) is attached
-            # to the result so the LLM sees it in the tool result and can adjust.
-            feedback = get_feedback(issues)
-            if feedback:
-                result.feedback = feedback
-
-        return None, result.feedback
-
-    def __call__(self, block: CodeBlock) -> PythonResult:
-        error_result, feedback = self._prepare(block)
-        if error_result is not None:
-            return error_result
-        result = PythonResult()
-        if feedback:
-            result.feedback = feedback
+            return result
 
         runtime = self.runtime
-        old_stdout, old_stderr = sys.stdout, sys.stderr
         captured_stdout = StringIO()
         captured_stderr = StringIO()
-        sys.stdout, sys.stderr = captured_stdout, captured_stderr
+        task_log = getattr(getattr(runtime, "task", None), "log", None)
+        stdout_log = task_log.info if task_log else self.log.info
+        stderr_log = task_log.error if task_log else self.log.error
+        stdout_stream = TaskLogStream(captured_stdout, stdout_log, terminal_stream)
+        stderr_stream = TaskLogStream(captured_stderr, stderr_log, terminal_stream)
+        stdout_proxy = bind_thread_stream("stdout", stdout_stream)
+        stderr_proxy = bind_thread_stream("stderr", stderr_stream)
+        stdin_proxy = bind_thread_stream("stdin", self.blocked_stdin)
         gs = self._globals.copy()
+        gs['input'] = blocked_input
         gs['utils'] = runtime
+        if block.abs_path:
+            gs['__file__'] = str(block.abs_path)
         runtime.start_block(block)
+        old_trace = sys.gettrace()
+
+        def cancellation_trace(frame, event, arg):
+            if cancel_event is not None and cancel_event.is_set():
+                raise ExecutionCancelled("Execution cancelled")
+            return cancellation_trace
+
         try:
-            with self.block_importer:
+            if cancel_event is not None:
+                sys.settrace(cancellation_trace)
+            with ProcessExitGuard(), self.block_importer, in_process_scope(self.session_env):
                 exec(block.co, gs)
             self.block_importer.add_module(block.name, block.co)
+        except ExecutionCancelled as e:
+            error = str(e)
+            self.runtime.set_state(success=False, error=error)
+            result.errstr = error
         except (SystemExit, Exception) as e:
+            error = format_system_exit(e) if isinstance(e, SystemExit) else str(e)
             # 如果是 SystemExit 且已经设置了错误状态，则保留原有错误信息
             if isinstance(e, SystemExit) and \
                runtime.current_state.get('success') is False and \
                runtime.current_state.get('error'):
                 pass
             else:
-                self.runtime.set_state(success=False, error=str(e))
+                self.runtime.set_state(success=False, error=error)
 
-            self.log.error(f"Error in code block {block.name}: {str(e)}")
+            self.log.error(f"Error in code block {block.name}: {error}")
 
             # 如果已经有错误信息，优先使用
             if runtime.current_state.get('error'):
                 result.errstr = runtime.current_state.get('error')
             else:
-                result.errstr = str(e)
+                result.errstr = error
 
             result.traceback = traceback.format_exc()
         finally:
-            sys.stdout = old_stdout
-            sys.stderr = old_stderr
+            sys.settrace(old_trace)
+            self._remember_server_resources(gs)
+            stdout_stream.flush()
+            stderr_stream.flush()
+            stdout_proxy.unbind()
+            stderr_proxy.unbind()
+            stdin_proxy.unbind()
 
         s = captured_stdout.getvalue().strip()
         if s:
@@ -154,6 +357,55 @@ class PythonExecutor():
 
         return result
 
+    def _remember_server_resources(self, namespace):
+        resources = {}
+        for value in namespace.values():
+            if isinstance(value, type):
+                continue
+            try:
+                is_server = callable(getattr(value, 'server_close', None))
+                is_listener = isinstance(value, socket.socket) and bool(
+                    value.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+                )
+            except (OSError, TypeError, ValueError):
+                continue
+            if is_server or is_listener:
+                resources[id(value)] = value
+
+        if resources:
+            with self._server_resources_lock:
+                self._server_resources.update(resources)
+
+    def cleanup(self):
+        """Close listening resources created by executed Python blocks."""
+        with self._server_resources_lock:
+            resources = list(self._server_resources.values())
+            self._server_resources.clear()
+
+        for resource in resources:
+            try:
+                if hasattr(resource, 'should_exit'):
+                    resource.should_exit = True
+                close = getattr(resource, 'server_close', None)
+                if not callable(close):
+                    close = getattr(resource, 'close', None)
+                if callable(close):
+                    close()
+            except Exception as e:
+                self.log.warning(f'Failed to close Exec server resource: {e}')
+
+            shutdown = getattr(resource, 'shutdown', None)
+            if callable(shutdown):
+                def shutdown_safely():
+                    try:
+                        shutdown()
+                    except Exception as e:
+                        self.log.warning(f'Failed to shut down Exec server resource: {e}')
+
+                thread = threading.Thread(target=shutdown_safely, daemon=True)
+                thread.start()
+                thread.join(timeout=1)
+
     def filter_result(self, vars):
         if isinstance(vars, dict):
             ret = {}
@@ -167,101 +419,3 @@ class PythonExecutor():
         else:
             ret = vars if is_json_serializable(vars) else '<filtered>'
         return ret
-
-
-class SubprocessPythonExecutor(PythonExecutor):
-    """Run Python blocks in a separate worker process (xero9 / A2 S1).
-
-    Reuses the parent's compile path (``_prepare``) so syntax handling,
-    auto-fixes and feedback are identical, then marshals the compiled code to
-    a persistent worker.  A C-level hang inside the worker is bounded by the
-    block timeout + tree-kill, and never freezes the agent process.
-    """
-
-    name = 'python'
-
-    def __init__(self, runtime, settings=None):
-        super().__init__(runtime, settings)
-        self._timeout = self._num(settings, 'exec_py_timeout', 120.0)
-        self._grace = self._num(settings, 'exec_py_grace', 30.0)
-        self._client = None
-
-    @staticmethod
-    def _num(settings, key: str, default: float) -> float:
-        if settings is not None:
-            try:
-                return float(settings.get(key, default))
-            except (TypeError, ValueError):
-                pass
-        return default
-
-    def _get_client(self, cwd):
-        if self._client is None:
-            self._client = PythonWorkerClient(
-                cwd=cwd,
-                timeout=self._timeout,
-                grace=self._grace,
-                on_event=self._on_event,
-            )
-        return self._client
-
-    def _on_event(self, event: str, kwargs: dict) -> None:
-        try:
-            task = getattr(self.runtime, 'task', None)
-            if task is not None and hasattr(task, 'emit'):
-                task.emit(event, **kwargs)
-        except Exception:
-            self.log.debug("subprocess executor: event dispatch failed", event=event)
-
-    def _collect_modules(self, current: CodeBlock) -> dict:
-        """Other blocks' compiled code objects, so ``from blocks import x`` works."""
-        modules = {}
-        task = getattr(self.runtime, 'task', None)
-        blocks = getattr(task, 'blocks', None)
-        if blocks is None:
-            return modules
-        try:
-            iterator = iter(blocks)
-        except TypeError:
-            return modules
-        for b in iterator:
-            if getattr(b, 'name', None) == current.name:
-                continue
-            if getattr(b, 'co', None) is None:
-                try:
-                    fix_and_compile(b)
-                except Exception:
-                    pass
-            if getattr(b, 'co', None) is not None:
-                modules[b.name] = b.co
-        return modules
-
-    def __call__(self, block: CodeBlock) -> PythonResult:
-        error_result, feedback = self._prepare(block)
-        if error_result is not None:
-            return error_result
-        result = PythonResult()
-        if feedback:
-            result.feedback = feedback
-
-        task = getattr(self.runtime, 'task', None)
-        cwd = getattr(task, 'cwd', None)
-        modules = self._collect_modules(block)
-        frame = self._get_client(str(cwd) if cwd else None).execute(
-            name=block.name,
-            co=block.co,
-            filename=str(block.abs_path) if block.abs_path else block.name,
-            modules=modules,
-        )
-        result.stdout = frame.get('stdout')
-        result.stderr = frame.get('stderr')
-        result.errstr = frame.get('errstr')
-        result.traceback = frame.get('traceback')
-        states = frame.get('states')
-        result.states = self.filter_result(states) if states else None
-        return result
-
-    def close(self) -> None:
-        if self._client is not None:
-            self._client.close()
-            self._client = None

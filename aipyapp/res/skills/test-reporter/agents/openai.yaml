@@ -1,0 +1,4 @@
+interface:
+  display_name: "Test Reporter"
+  short_description: "Run validation work and write a structured test report."
+  default_prompt: "Execute or review project validation steps and produce a test report with scope, environment, evidence, results, defects, and risks."

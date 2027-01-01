@@ -1,0 +1,4 @@
+interface:
+  display_name: "Implementation Engineer"
+  short_description: "Implement software changes and keep the project runnable."
+  default_prompt: "Implement the required software changes from the project requirements and design, update supporting files, and keep the project runnable."

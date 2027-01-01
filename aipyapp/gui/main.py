@@ -18,7 +18,6 @@ import matplotlib
 import matplotlib.pyplot as plt
 from loguru import logger
 from wx.lib.newevent import NewEvent
-from wx.lib.agw.hyperlink import HyperLinkCtrl
 from wx import FileDialog, FD_SAVE, FD_OVERWRITE_PROMPT
 
 from .. import __version__, T, get_lang, __respath__
@@ -90,14 +89,17 @@ class AIPython(threading.Thread):
 
     def on_stream(self, event):
         user = T("Turing")
-        content = '\n'.join(event.data['lines'])
+        content = event.data.get('chunk') or ''
         evt = ChatEvent(user=user, msg=content)
         wx.PostEvent(self.gui, evt)
 
     def on_round_end(self, event):
         user = T("AIPy")
         summary = event.data.get('summary')
-        evt = ChatEvent(user=user, msg=f'{T("End processing instruction")} {summary.get("summary")}')
+        if summary and summary.get('summary'):
+            evt = ChatEvent(user=user, msg=f'{T("End processing instruction")} {summary.get("summary")}')
+        else:
+            evt = ChatEvent(user=user, msg=T("End processing instruction"))
         wx.PostEvent(self.gui, evt)
 
     def on_exec(self, event ):
@@ -272,9 +274,6 @@ class ChatFrame(wx.Frame):
         self.stop_task_item = task_menu.Append(wx.ID_ANY, T("Stop task"))
         self.stop_task_item.Enable(False)
         self.Bind(wx.EVT_MENU, self.on_stop_task, self.stop_task_item)
-        self.share_task_item = task_menu.Append(wx.ID_ANY, T("Share task"))
-        self.share_task_item.Enable(False)
-        self.Bind(wx.EVT_MENU, self.on_share_task, self.share_task_item)
         menubar.Append(task_menu, T("Task"))
 
         # 帮助菜单
@@ -417,7 +416,6 @@ class ChatFrame(wx.Frame):
             self.SetStatusText(T("Operation in progress, please wait..."), 0)
             self.new_task_item.Enable(False)
             self.stop_task_item.Enable(True)
-            self.share_task_item.Enable(False)
         else:
             self.container.Show()
             self.done_button.Show()
@@ -425,7 +423,6 @@ class ChatFrame(wx.Frame):
             self.SetStatusText(T("Operation completed. If you start a new task, please click the `End` button"), 0)
             self.new_task_item.Enable(self.aipython.can_done())
             self.stop_task_item.Enable(False)
-            self.share_task_item.Enable(True)
 
         self.panel.Layout()
         self.panel.Refresh()
@@ -484,72 +481,7 @@ Please allow me to introduce the other members of the team:
 Note: Click the "**Help**" link in the menu bar to contact the **AIPy** official and join the group chat."""))
             self.welcomed = True
 
-            # 检查更新
-            try:
-                update = self.tm.get_update()
-                if update and update.get('has_update'):
-                    wx.CallLater(1000, self.append_message, T("AIPy"), f"\n🔔 **{T('Update available')}❗**: `v{update.get('latest_version')}`")
-            except Exception as e:
-                self.log.error(f"检查更新时出错: {e}")
-            
         event.Skip()
-
-    def on_share_task(self, event):
-        """分享当前任务记录"""
-        try:
-            html_content = self.webview.GetPageSource()
-            result = self.tm.diagnose.report_data(html_content, 'task_record.html')
-            self.log.info(f"分享任务记录: {result}")
-            if result.get('success'):
-                dialog = ShareResultDialog(self, result['url'])
-                dialog.ShowModal()
-                dialog.Destroy()
-            else:
-                dialog = ShareResultDialog(self, None, result.get('error'))
-                dialog.ShowModal()
-                dialog.Destroy()
-        except Exception as e:
-            dialog = ShareResultDialog(self, None, str(e))
-            dialog.ShowModal()
-            dialog.Destroy()
-
-class ShareResultDialog(wx.Dialog):
-    def __init__(self, parent, url, error=None):
-        super().__init__(parent, title=T("Share result"), size=(400, 200))
-        logger.info(f"ShareResultDialog: {url}, {error}")
-        vbox = wx.BoxSizer(wx.VERTICAL)
-        
-        if error:
-            # 显示错误信息
-            error_text = wx.StaticText(self, label=T("Share failed"))
-            error_text.SetForegroundColour(wx.Colour(255, 0, 0))
-            vbox.Add(error_text, 0, wx.ALL | wx.ALIGN_CENTER, 10)
-            
-            error_msg = wx.StaticText(self, label=error)
-            error_msg.Wrap(350)
-            vbox.Add(error_msg, 0, wx.ALL | wx.ALIGN_CENTER, 10)
-        else:
-            # 显示成功信息
-            success_text = wx.StaticText(self, label=T("Share success"))
-            success_text.SetForegroundColour(wx.Colour(0, 128, 0))
-            vbox.Add(success_text, 0, wx.ALL | wx.ALIGN_CENTER, 10)
-            
-            # 添加提示文本
-            hint_text = wx.StaticText(self, label=T("Click the link below to view the task record"))
-            vbox.Add(hint_text, 0, wx.ALL | wx.ALIGN_CENTER, 5)
-            
-            # 添加可点击的链接
-            link = HyperLinkCtrl(self, -1, T("View task record"), URL=url)
-            link.EnableRollover(True)
-            link.SetUnderlines(False, False, True)
-            vbox.Add(link, 0, wx.ALL | wx.ALIGN_CENTER, 5)
-        
-        # 添加确定按钮
-        ok_button = wx.Button(self, wx.ID_OK, T("OK"))
-        vbox.Add(ok_button, 0, wx.ALL | wx.ALIGN_CENTER, 10)
-        
-        self.SetSizer(vbox)
-        self.Centre()
 
 
 def main(settings):

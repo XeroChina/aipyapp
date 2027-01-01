@@ -1,12 +1,31 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 
+import argparse
 from datetime import datetime
 from rich.table import Table
 from rich.tree import Tree
 
 from ..base import CommandMode, ParserCommand
 from aipyapp import T
+from aipyapp.aipy.context import ContextConfig
+
+
+def parse_context_window_tokens(value: str) -> int | str:
+    if value.lower() == 'auto':
+        return 'auto'
+    try:
+        tokens = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            T("Context window tokens must be a positive integer or 'auto'")
+        ) from exc
+    if tokens <= 0:
+        raise argparse.ArgumentTypeError(
+            T("Context window tokens must be a positive integer or 'auto'")
+        )
+    return tokens
+
 
 class ContextCommand(ParserCommand):
     """上下文管理命令"""
@@ -19,10 +38,32 @@ class ContextCommand(ParserCommand):
         subparsers.add_parser('clear', help=T('Clear context'))
         subparsers.add_parser('stats', help=T('Show context stats'))
         parser = subparsers.add_parser('config', help=T('Show context config'))
-        parser.add_argument('--strategy', choices=['sliding_window', 'importance_filter', 'summary_compression', 'hybrid'], help=T('Set compression strategy'))
-        parser.add_argument('--max-tokens', type=int, help=T('Set max tokens'))
-        parser.add_argument('--max-rounds', type=int, help=T('Set max rounds'))
-        parser.add_argument('--auto-compress', action='store_true', help=T('Set auto compress'))
+        parser.add_argument(
+            '--context-window-tokens',
+            type=parse_context_window_tokens,
+            help=T("Set context window tokens or use 'auto'"),
+        )
+        parser.add_argument(
+            '--trigger-ratio',
+            type=float,
+            help=T('Set compression trigger ratio'),
+        )
+        parser.add_argument(
+            '--target-ratio',
+            type=float,
+            help=T('Set compression target ratio'),
+        )
+        parser.add_argument(
+            '--reserved-output-tokens',
+            type=int,
+            help=T('Set reserved output tokens'),
+        )
+        parser.add_argument(
+            '--auto-compress',
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help=T('Set auto compress'),
+        )
         
     def cmd(self, args, ctx):
         self.cmd_show(args, ctx)
@@ -104,15 +145,27 @@ class ContextCommand(ParserCommand):
         
         table.add_row(T("Message count"), str(stats['message_count']))
         table.add_row(T("Current token"), str(stats['total_tokens']))
-        #table.add_row(T("Max tokens"), str(stats['max_tokens']))
-        #table.add_row(T("Compression ratio"), f"{stats['compression_ratio']:.2f}")
+        table.add_row(T("Predicted tokens"), str(stats['predicted_tokens']))
+        table.add_row(T("Compression trigger"), str(stats['trigger_tokens']))
+        table.add_row(T("Compression target"), str(stats['target_tokens']))
+        table.add_row(T("Compression count"), str(stats['compression_count']))
+        table.add_row(T("Compression failures"), str(stats['compression_failure_count']))
         table.add_row(T("Last compression"), datetime.fromtimestamp(stats['last_compression']).strftime("%Y-%m-%d %H:%M:%S") if stats['last_compression'] else T("N/A"))
         
         console.print(table)
     
     def cmd_config(self, args, ctx):
         """显示上下文配置"""
-        if args.strategy or args.max_tokens or args.max_rounds:
+        if any(
+            value is not None
+            for value in (
+                args.context_window_tokens,
+                args.trigger_ratio,
+                args.target_ratio,
+                args.reserved_output_tokens,
+                args.auto_compress,
+            )
+        ):
             return self._update_config(args, ctx)
 
         task = ctx.task
@@ -123,15 +176,32 @@ class ContextCommand(ParserCommand):
         table.add_column(T("Config item"), style="cyan")
         table.add_column(T("Value"), style="white")
         
-        table.add_row(T("Strategy"), config.strategy.value)
-        table.add_row(T("Max tokens"), str(config.max_tokens))
-        table.add_row(T("Max rounds"), str(config.max_rounds))
+        table.add_row(
+            T("Context window tokens"),
+            str(task.context_manager.context_window_tokens),
+        )
+        table.add_row(
+            T("Context window source"),
+            T(
+                {
+                    'context_config': 'Context config override',
+                    'llm_config': 'LLM config',
+                    'model_registry': 'Model registry',
+                    'builtin_fallback': 'Builtin fallback',
+                }[task.context_manager.context_window_source]
+            ),
+        )
+        table.add_row(
+            T("Context window override"),
+            str(config.context_window_tokens)
+            if config.context_window_tokens is not None
+            else T("Auto"),
+        )
+        table.add_row(T("Compression trigger ratio"), str(config.compression_trigger_ratio))
+        table.add_row(T("Compression target ratio"), str(config.compression_target_ratio))
+        table.add_row(T("Reserved output tokens"), str(config.reserved_output_tokens))
+        table.add_row(T("Tool result max tokens"), str(config.tool_result_max_tokens))
         table.add_row(T("Auto compress"), str(config.auto_compress))
-        table.add_row(T("Compression ratio"), str(config.compression_ratio))
-        table.add_row(T("Importance threshold"), str(config.importance_threshold))
-        table.add_row(T("Summary max length"), str(config.summary_max_length))
-        table.add_row(T("Preserve system message"), str(config.preserve_system))
-        table.add_row(T("Preserve recent rounds"), str(config.preserve_recent))
         
         console.print(table)
     
@@ -140,19 +210,29 @@ class ContextCommand(ParserCommand):
         task = ctx.task
         console = ctx.console
         
-        current_config = task.context_manager.config
-        
-        # 更新配置
-        if args.strategy:
-            if not current_config.set_strategy(args.strategy):
-                console.print(T("Invalid strategy: {}, using default strategy", args.strategy), style="red")
-        
-        if args.max_tokens:
-            current_config.max_tokens = args.max_tokens
-        
-        if args.max_rounds:
-            current_config.max_rounds = args.max_rounds
+        updates = {}
+        if args.context_window_tokens is not None:
+            updates['context_window_tokens'] = (
+                None
+                if args.context_window_tokens == 'auto'
+                else args.context_window_tokens
+            )
+        if args.trigger_ratio is not None:
+            updates['compression_trigger_ratio'] = args.trigger_ratio
+        if args.target_ratio is not None:
+            updates['compression_target_ratio'] = args.target_ratio
+        if args.reserved_output_tokens is not None:
+            updates['reserved_output_tokens'] = args.reserved_output_tokens
+        if args.auto_compress is not None:
+            updates['auto_compress'] = args.auto_compress
+
+        try:
+            current = task.context_manager.config.model_dump()
+            current_config = ContextConfig.model_validate({**current, **updates})
+        except ValueError as exc:
+            console.print(str(exc), style="red")
+            return False
         
         # 应用新配置
         task.context_manager.update_config(current_config)
-        console.print(T("Config updated"), style="green") 
+        console.print(T("Config updated"), style="green")

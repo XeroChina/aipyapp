@@ -8,25 +8,14 @@ from typing import Any
 from loguru import logger
 
 class PythonRuntime(ABC):
-    def __init__(self, envs=None, session=None, settings=None):
+    def __init__(self, envs=None, session=None):
         self.envs = envs if envs is not None else {}
         self.session = session if session is not None else {}
-        self.settings = settings
         self.packages = set()
         self.block_states = {}
         self.current_state = {}
         self.block = None
         self.log = logger.bind(src='runtime')
-
-    @property
-    def install_timeout(self) -> int:
-        """Timeout (seconds) for pip install; independent of exec_timeout."""
-        if self.settings is not None:
-            try:
-                return int(self.settings.get('install_timeout', 300))
-            except (TypeError, ValueError):
-                pass
-        return 300
 
     def start_block(self, block):
         """开始一个新的代码块执行"""
@@ -101,8 +90,7 @@ class PythonRuntime(ABC):
         packages = list(set(packages) - self.packages)
         if not packages:
             return True
-        
-        cmd = [sys.executable, "-m", "pip", "install"]
+        cmd = ["uv", "pip", "install"]
         if upgrade:
             cmd.append("--upgrade")
         if quiet:
@@ -110,21 +98,12 @@ class PythonRuntime(ABC):
         cmd.extend(packages)
 
         try:
-            # check_call has no timeout; use run(timeout=...) so a hung pip
-            # cannot block the agent forever.  The treekill patch (installed
-            # by aipyapp.exec.prun at import time) guarantees the whole pip
-            # process tree is terminated when the timeout fires.
-            cp = subprocess.run(cmd, timeout=self.install_timeout)
-            if cp.returncode != 0:
-                self.log.error("依赖安装失败: {}", " ".join(packages))
-                return False
+            subprocess.check_call(cmd)
             self.packages.update(packages)
             return True
-        except subprocess.TimeoutExpired:
-            self.log.error(
-                "依赖安装超时（{}s）: {}", self.install_timeout, " ".join(packages)
-            )
-
+        except subprocess.CalledProcessError:
+            self.log.error("依赖安装失败: {}", " ".join(packages))
+        
         return False
 
     def ensure_requirements(self, path="requirements.txt", **kwargs):

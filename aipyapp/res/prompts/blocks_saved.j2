@@ -1,0 +1,37 @@
+{# 上一条回复没有工具调用、但有代码块按 path 写入了文件时的反馈
+参数:
+- saved: 已保存的代码块 [{name, path, size}]
+- failed: 指定了 path 但保存失败的代码块 [{name, path}]
+- unsaved: 未指定 path、未保存的代码块 [{name}]
+- unparsed_tool_call: 未能解析的工具调用标记片段
+#}
+<blocks_saved>
+The code blocks in your previous message were saved to files:
+{% for b in saved %}
+- `{{ b.name }}` -> {{ b.path }}{% if b.size is not none %} ({{ b.size }} bytes){% endif %}
+
+{% endfor %}
+{% if failed %}
+
+These code blocks could NOT be saved, check the path and write them again:
+{% for b in failed %}
+- `{{ b.name }}` -> {{ b.path }}
+{% endfor %}
+{% endif %}
+{% if unsaved %}
+
+These code blocks have no `path`, so they were neither saved nor executed: {% for b in unsaved %}`{{ b.name }}`{% if not loop.last %}, {% endif %}{% endfor %}.
+To run one, call `Exec` with {"name": "<block name>"}.
+{% endif %}
+{% if unparsed_tool_call %}
+
+{% include 'unparsed_tool_call.j2' %}
+
+
+{% include 'tool_call_format_reminder.j2' %}
+{% endif %}
+
+Code blocks are only saved, never executed automatically.
+- If more work is needed, continue with the next step (write the next file, or use a tool such as `Exec` to run or verify).
+- If the whole task is complete, reply to the user with a summary as text, then call `Finish`.
+</blocks_saved>

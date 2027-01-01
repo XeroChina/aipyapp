@@ -13,3 +13,9 @@ except ImportError:
 __respkg__ = f'{__package__}.res'
 __respath__ = resources.files(__respkg__)
 __pkgpath__ = resources.files(__package__)
+
+
+def run(*args, **kwargs):
+    from .api import run as _run
+
+    return _run(*args, **kwargs)

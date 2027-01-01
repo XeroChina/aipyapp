@@ -3,6 +3,7 @@ from collections import defaultdict, namedtuple
 from loguru import logger
 
 from .. import T, __respath__
+from .base import ErrorMessage
 from .base_openai import OpenAIBaseClient
 from .client_claude import ClaudeClient
 from .client_ollama import OllamaClient
@@ -52,10 +53,45 @@ class GrokClient(OpenAIBaseClient):
 
 class TrustClient(OpenAIBaseClient):
     MODEL = 'auto'
+    kind = 'trust'
 
     @property
     def base_url(self):
         return self.config.base_url or T("https://sapi.trustoken.ai/v1")
+
+    def __call__(self, messages, stream_processor=None, **kwargs):
+        result = super().__call__(messages, stream_processor, **kwargs)
+        # 如果使用非 auto 模型且超过最大重试次数仍失败，则切换到 auto 重试
+        # 可通过配置项 auto_fallback: false 关闭此行为（默认开启）
+        if isinstance(result, ErrorMessage) and self.model != 'auto' and self.config.auto_fallback:
+            old_model = self.model
+            self.config.model = 'auto'
+            # 切到 auto 后清理原模型的思考等级参数，避免本次重试及后续请求继续携带原模型等级。
+            if isinstance(self.config.extra_body, dict):
+                self.config.extra_body.pop('reasoning', None)
+                self.config.extra_body.pop('reasoning_effort', None)
+            if isinstance(self.config.extra_fields, dict):
+                self.config.extra_fields.pop('reasoning_effort', None)
+                if isinstance(self.config.extra_fields.get('extra_body'), dict):
+                    self.config.extra_fields['extra_body'].pop('reasoning', None)
+                    self.config.extra_fields['extra_body'].pop('reasoning_effort', None)
+            kwargs.pop('reasoning_effort', None)
+            if isinstance(kwargs.get('extra_body'), dict):
+                retry_extra_body = dict(kwargs['extra_body'])
+                retry_extra_body.pop('reasoning', None)
+                retry_extra_body.pop('reasoning_effort', None)
+                if retry_extra_body:
+                    kwargs['extra_body'] = retry_extra_body
+                else:
+                    kwargs.pop('extra_body', None)
+            msg = T("Model '{}' failed after max retries. Switching to 'auto' for this session.", old_model)
+            self.log.warning("Trustoken model '{}' exhausted retries, switching to 'auto'", old_model)
+            try:
+                print(msg, flush=True)
+            except (BrokenPipeError, OSError):
+                pass
+            result = super().__call__(messages, stream_processor, **kwargs)
+        return result
 
 
 class AzureOpenAIClient(OpenAIBaseClientV2):
@@ -214,3 +250,22 @@ class ClientManager(object):
 
     def get_model_info(self, model: str):
         return self.model_registry.get_model_info(model)
+
+    def get_context_length(self, client=None) -> tuple[int | None, str | None]:
+        """Resolve context capacity from client config, then model metadata."""
+        client = client or self.current
+        if not client:
+            return None, None
+
+        configured_length = client.config.context_length
+        if configured_length is not None:
+            return configured_length, 'llm_config'
+
+        model = client.model
+        if not model:
+            return None, None
+        model_name = model.lower().rsplit('/', 1)[-1]
+        model_info = self.get_model_info(model_name)
+        if model_info:
+            return model_info.context_length, 'model_registry'
+        return None, None

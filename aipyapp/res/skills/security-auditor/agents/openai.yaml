@@ -1,0 +1,4 @@
+interface:
+  display_name: "Security Auditor"
+  short_description: "Review project security risks and write an audit report."
+  default_prompt: "Audit the software project for security risks and write a structured security report with findings, severity, impact, remediation, and residual risks."

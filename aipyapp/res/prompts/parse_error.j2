@@ -4,6 +4,12 @@ The following error occurred while parsing the response message:
 
 {{ errors.to_json() }}
 
+{% if skipped %}
+Because of this error, NONE of the {{ skipped|length }} tool call(s) in your previous message were executed: {{ skipped|map(attribute='id')|join(', ') }}.
+Any code blocks in that message were still registered. Fix the error and resend ALL the tool calls in one message.
+
+{% endif %}
+{% include 'tool_call_format_reminder.j2' %}
 Please fix the error and try again.
 </message_parse_error>
 {% endif %}

@@ -12,10 +12,13 @@ from .cmd_block import BlockCommand
 from .cmd_plugin import PluginCommand
 from .cmd_custom import CustomCommand
 from .cmd_compact import CompactCommand
+from .cmd_skill import SkillCommand
+from .cmd_memory import MemoryCommand
+from .cmd_job import JobCommand
 
 # 内置命令列表
 BUILTIN_COMMANDS = [
     InfoCommand, LLMCommand, RoleCommand, DisplayCommand, PluginCommand, StepsCommand,
-    SubTaskCommand, CompactCommand,BlockCommand, ContextCommand, TaskCommand, MCPCommand, 
-    HelpCommand, CustomCommand
+    SubTaskCommand, CompactCommand, BlockCommand, ContextCommand, TaskCommand, MCPCommand,
+    HelpCommand, CustomCommand, SkillCommand, MemoryCommand, JobCommand
 ]

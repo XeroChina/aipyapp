@@ -1,0 +1,4 @@
+interface:
+  display_name: "Requirements Writer"
+  short_description: "Produce a structured software requirements specification."
+  default_prompt: "Analyze the project context and write a requirements specification with scope, functional requirements, non-functional requirements, assumptions, and acceptance criteria."

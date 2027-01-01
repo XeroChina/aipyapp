@@ -9,7 +9,7 @@ These are the results of the tool calls in the previous message, processed in or
 {% set tool_name = toolcall_result.tool_name %}
 {% set result = toolcall_result.result %}
 <tool_call_result tool_name="{{ tool_name }}">
-{{ result.to_json() }}
+{{ result.to_json() | truncate(max_tokens) }}
 </tool_call_result>
 {% endfor %}
 
