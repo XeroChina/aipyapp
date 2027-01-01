@@ -638,6 +638,9 @@ class AipyBackend:
         settings.gui = False
         settings.debug = False
         settings.config_dir = cfg
+        # ACP has no interactive approver; enable the install_allowlist gate in
+        # CliPythonRuntime.install_packages (P0 follow-up).
+        settings["acp_mode"] = True
         if conf.check_config(gui=True) == "TrustToken":
             from aipyapp.config import LLMConfig
 

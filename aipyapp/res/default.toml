@@ -1,6 +1,10 @@
 workdir = 'work'
 share_result = true
 auto_install = true
+# ACP 模式下允许自动 pip 安装的纯包名白名单（默认空 = 全部拒绝）；
+# 仅在 install_allowlist 内且 auto_install=true 时才会执行 pip，拒绝 URL/VCS/本地路径/版本约束；
+# 如需放行，在 ~/.aipyapp/user_config.toml 中写 install_allowlist = ["requests", ...]
+install_allowlist = []
 # 代码块子进程（bash/powershell/node 等）的默认超时（秒）；treekill 保证超时后整棵进程树被终止
 exec_timeout = 30
 # pip install_packages 的超时（秒）；pip 正常可能需要几十秒到几分钟，独立于 exec_timeout

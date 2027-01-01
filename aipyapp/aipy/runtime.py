@@ -3,6 +3,7 @@
 import sys
 import json
 import pickle
+import re
 from typing import Union, Any, Dict
 from functools import wraps
 import inspect
@@ -13,6 +14,15 @@ from .functions import FunctionManager, FunctionNotFoundError
 from .. import T, TaskPlugin
 from ..exec import PythonRuntime
 from .blocks import CodeBlock
+
+# PEP 508 plain package name; URLs, VCS specs, local paths and extras/markers
+# are deliberately rejected in ACP mode (no human approval in the loop).
+_PKG_NAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$")
+
+
+def _normalize_pkg_name(name: str) -> str:
+    """PEP 503 normalization for allowlist comparisons."""
+    return re.sub(r"[-_.]+", "-", name).lower()
 
 def restore_output(func):
     @wraps(func)
@@ -33,6 +43,11 @@ class CliPythonRuntime(PythonRuntime):
         self.gui = task.gui
         self._auto_install = task.settings.get('auto_install')
         self._auto_getenv = task.settings.get('auto_getenv')
+        self._acp_mode = bool(task.settings.get('acp_mode'))
+        self._install_allowlist = {
+            _normalize_pkg_name(str(pkg))
+            for pkg in (task.settings.get('install_allowlist') or [])
+        }
         self.function_manager = FunctionManager()
 
     @property
@@ -144,7 +159,28 @@ class CliPythonRuntime(PythonRuntime):
         """
         message = f"LLM {T('Request to install third-party packages')}: {packages}"
         self.task.emit('runtime_message', message=message, status='warning')
-        
+
+        # ACP has no interactive approver: Display.confirm() just returns
+        # ``auto``, so auto_install=true alone would let the model pip-install
+        # arbitrary specs (including URLs / VCS / local paths).  Restrict ACP
+        # installs to plain names explicitly listed in install_allowlist.
+        if self._acp_mode:
+            rejected = [
+                str(spec) for spec in packages
+                if not _PKG_NAME_RE.fullmatch(str(spec))
+                or _normalize_pkg_name(str(spec)) not in self._install_allowlist
+            ]
+            if rejected:
+                self.task.emit(
+                    'runtime_message',
+                    message=T(
+                        "Auto package install in ACP mode requires install_allowlist (rejected: {}), configure in ~/.aipyapp/user_config.toml",
+                        ", ".join(rejected),
+                    ),
+                    status='error',
+                )
+                return False
+
         if self.display:
             prompt = f"{T('If you agree, please enter')} 'y'> "
             ok = self.display.confirm(prompt, auto=self._auto_install)

@@ -5,6 +5,7 @@
 
 import traceback
 import subprocess
+from pathlib import Path
 from typing import Optional
 
 from loguru import logger
@@ -45,6 +46,11 @@ class SubprocessExecutor:
             cmd = None
         return cmd
 
+    def get_cwd(self, block):
+        """Explicit working directory for the child process (no global chdir)."""
+        base_dir = getattr(block, 'base_dir', None)
+        return Path(base_dir) if base_dir else None
+
     def __call__(self, block) -> ProcessResult:
         """执行代码块"""
         cmd = self.get_cmd(block)
@@ -54,7 +60,16 @@ class SubprocessExecutor:
         self.log.info(f"Exec: {cmd}")
 
         try:
-            cp = subprocess.run(cmd, shell=False, capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=self.timeout)
+            cp = subprocess.run(
+                cmd,
+                shell=False,
+                cwd=self.get_cwd(block),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                timeout=self.timeout,
+            )
             stdout = cp.stdout.strip() if cp.stdout else None
             stderr = cp.stderr.strip() if cp.stderr else None
 

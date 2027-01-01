@@ -39,6 +39,8 @@ class _Runtime:
         rt = object.__new__(CliPythonRuntime)
         rt.task = _Task(display)
         rt._auto_install = auto_install
+        rt._acp_mode = False
+        rt._install_allowlist = set()
         rt.ensure_calls = []
 
         def _ensure(*packages):

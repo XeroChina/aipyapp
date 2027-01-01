@@ -12,6 +12,7 @@ import weakref
 from typing import Any, Dict, List, Union, TYPE_CHECKING
 from pathlib import Path
 from functools import wraps
+from contextlib import contextmanager
 from importlib.resources import read_text
 
 from pydantic import BaseModel, Field, ValidationError, field_serializer, field_validator
@@ -129,6 +130,26 @@ class TaskData(BaseModel):
         self.steps.append(step)
 
 
+@contextmanager
+def _cwd_scope(target: Path):
+    """Switch process cwd only for the duration of a step, always restoring it.
+
+    Python code blocks still execute via ``exec`` in this process and rely on
+    relative paths resolving to the task directory, so the switch cannot be
+    removed entirely without isolating Python execution.  Scoping it prevents
+    cwd drift across tasks / ACP turns.
+    """
+    prev = Path.cwd()
+    os.chdir(target)
+    try:
+        yield
+    finally:
+        try:
+            os.chdir(prev)
+        except OSError:
+            pass
+
+
 class Task(Stoppable):
     def __init__(self, manager: TaskManager, data: TaskData | None = None, parent: Task | None = None, inherit_context: bool = False):
         super().__init__()
@@ -149,6 +170,9 @@ class Task(Stoppable):
         else:
             self.cwd = parent.cwd / self.task_id
             self.shared_dir = parent.shared_dir
+        # Bind code blocks to this task's directory so block paths and child
+        # process cwd never depend on the process-global cwd.
+        self.data.blocks.base_dir = str(self.cwd)
         self.log = self.create_logger()
 
         self.lang = None
@@ -443,10 +467,16 @@ class Task(Stoppable):
             self.log.warning('Task not saved, trying to save')
             self._auto_save()
 
-        # 切换到父目录，准备重命名任务目录。对子任务，切换回父任务目录
-        os.chdir(self.cwd.parent)
+        # Only leave the task directory if the process cwd is still inside it
+        # (Windows locks a directory used as cwd during rename).  With _cwd_scope
+        # in run(), cwd is normally already restored.
+        try:
+            cur = Path.cwd().resolve()
+            if cur == self.cwd.resolve() or self.cwd.resolve() in cur.parents:
+                os.chdir(self.cwd.parent)
+        except OSError:
+            pass
         if not self.parent:
-            # 切换到父目录，避免目录锁定
             try:
                 newname = safe_rename(self.cwd, self.instruction)
             except Exception:
@@ -516,13 +546,13 @@ class Task(Stoppable):
 
         # We MUST create the task directory here because it could be a resumed task.
         self.cwd.mkdir(exist_ok=True, parents=True)
-        os.chdir(self.cwd)
         self._saved = False
 
         step_data = StepData(initial_instruction=user_message, instruction=instruction, title=title)
         step = self.new_step(step_data)
         self.emit('step_started', instruction=instruction, step=len(self.steps), title=title)
-        response = step.run()
+        with _cwd_scope(self.cwd):
+            response = step.run()
         self.emit('step_completed', summary=step.get_summary(), response=response)
 
         self._auto_save()

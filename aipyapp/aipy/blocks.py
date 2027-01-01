@@ -18,6 +18,9 @@ class CodeBlock(BaseModel):
     lang: str = Field(title="Block language", min_length=1, strip_whitespace=True)
     code: str = Field(title="Block code", min_length=1)
     path: Optional[str] = Field(title="Block path", default=None)
+    # Task directory this block's relative path is resolved against.  Excluded
+    # from persistence so task.json stays portable; Task binds it on load.
+    base_dir: Optional[str] = Field(default=None, exclude=True)
     version: int = Field(default=1, ge=1, title="Block version")
     deps: Optional[Dict[str, set]] = Field(default_factory=dict, title="Block dependencies")
     co: CodeType | None = Field(default=None, title="Compiled code object", exclude=True)
@@ -60,7 +63,7 @@ class CodeBlock(BaseModel):
             return False
 
         try:
-            path = Path(self.path)
+            path = self.abs_path
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(self.code, encoding='utf-8')
         except Exception as e:
@@ -71,7 +74,11 @@ class CodeBlock(BaseModel):
     @property
     def abs_path(self):
         if self.path:
-            return Path(self.path).absolute()
+            p = Path(self.path)
+            if p.is_absolute():
+                return p
+            base = Path(self.base_dir) if self.base_dir else Path.cwd()
+            return (base / p).absolute()
         return None
 
     def get_lang(self):
@@ -87,10 +94,13 @@ class CodeBlocks(BaseModel):
 
     history: List[CodeBlock] = Field(default_factory=list)
     blocks: Dict[str, CodeBlock] = Field(default_factory=OrderedDict, exclude=True)
+    base_dir: Optional[str] = Field(default=None, exclude=True)
 
     def model_post_init(self, __context: Any):
         self._log = logger.bind(src='CodeBlocks')
         for block in self.history:
+            if block.base_dir is None:
+                block.base_dir = self.base_dir
             self.blocks[block.name] = block
 
     def __len__(self):
@@ -107,6 +117,8 @@ class CodeBlocks(BaseModel):
 
     def add_block(self, block: CodeBlock, validate: bool = True):
         """添加代码块"""
+        if block.base_dir is None:
+            block.base_dir = self.base_dir
         # 处理 block.path
         if not block.path:
             # 没有指定 path，使用 name.lang 作为文件名

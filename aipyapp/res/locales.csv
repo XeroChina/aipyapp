@@ -573,3 +573,4 @@ Note: Click the "**Help**" link in the menu bar to contact the **AIPy** official
 "Available subcommands","可用子命令","利用可能なサブコマンド"
 "Show current context statistics","显示当前上下文统计","現在のコンテキスト統計を表示"
 "No display to confirm package installation, auto_install={}","无界面确认包安装，按 auto_install={} 处理","「No display to confirm package installation, auto_install={}」"
+"Auto package install in ACP mode requires install_allowlist (rejected: {}), configure in ~/.aipyapp/user_config.toml","ACP 模式下自动安装依赖需在 install_allowlist 白名单内（已拒绝：{}），可在 ~/.aipyapp/user_config.toml 中配置","「Auto package install in ACP mode requires install_allowlist (rejected: {})」"
