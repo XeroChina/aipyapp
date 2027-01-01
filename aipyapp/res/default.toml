@@ -2,6 +2,11 @@ workdir = 'work'
 share_result = true
 auto_install = true
 max_context_compaction_retries = 6
+# uv pip install 的超时（秒）
+install_timeout = 300
+# ACP 模式下允许自动安装的纯包名白名单（PEP 503 规范化比较）；空 = 全部拒绝。
+# 如需放行，在 ~/.aipyapp/user_config.toml 中写 install_allowlist = ["requests", ...]
+install_allowlist = []
 
 [llm.trustoken]
 type = "trust"

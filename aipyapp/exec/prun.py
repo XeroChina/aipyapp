@@ -16,6 +16,11 @@ from loguru import logger
 
 from .session_env import merged_env
 from .types import ProcessResult
+from .treekill import install as _install_treekill
+
+# Windows: tie every Popen to a Job Object so kill()/terminate() takes the
+# whole process tree (grandchildren included), not just the direct child.
+_install_treekill()
 
 
 def _signal_tree(process: subprocess.Popen, *, force: bool) -> None:
