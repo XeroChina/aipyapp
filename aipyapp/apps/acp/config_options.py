@@ -39,10 +39,14 @@ MODEL_CONFIG_CATEGORY = "model"
 
 MCP_SYS_CONFIG_ID = "mcp_sys"
 MCP_USER_CONFIG_ID = "mcp_user"
-MCP_CONFIG_CATEGORY: dict[str, str] = {"kind": "mcp"}
+# The published agent-client-protocol 1.1.x schema types ``category`` as
+# ``Literal['mode','model','model_config','speed','thought_level'] | str | None``
+# (AiPy Pro's private SDK accepts arbitrary objects such as {"kind": "role"}).
+# Plain strings keep NewSessionResponse valid on the public SDK.
+MCP_CONFIG_CATEGORY = "mcp"
 
 AGENT_CONFIG_ID = "agent"
-AGENT_CONFIG_CATEGORY: dict[str, str] = {"kind": "role"}
+AGENT_CONFIG_CATEGORY = "role"
 
 
 def _client_model(client: Any) -> str:
