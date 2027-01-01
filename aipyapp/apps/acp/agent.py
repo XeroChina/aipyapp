@@ -81,6 +81,12 @@ from .meta import (
 )
 from .mcp import configure_mcp_servers
 from .observer import ACPObserver, _format_tool_result
+from .prompt_guard import (
+    PromptRecorder,
+    PromptTimeoutError,
+    get_prompt_timeout,
+    run_guarded,
+)
 from .sandbox_postprocess import enrich_tool_result_if_sandbox_blocked
 from .slash_commands import SlashCommandRunner, is_slash_command
 
@@ -374,6 +380,20 @@ def step_summary(step) -> dict[str, Any]:
     return summary
 
 
+def _setting(settings: Any, key: str, default: Any = None) -> Any:
+    """Read a setting from a dict-like or attribute-style settings object."""
+    if settings is None:
+        return default
+    try:
+        if hasattr(settings, "get"):
+            value = settings.get(key, default)
+            if value is not None:
+                return value
+    except Exception:
+        pass
+    return getattr(settings, key, default)
+
+
 def _apply_model_choice(task: Any, value: str, config_dir: Any = None) -> str:
     """Switch the session's model (catalog hit) or provider name.
 
@@ -421,6 +441,20 @@ class AipyAcpAgent(acp.Agent):
         self._boolean_config_supported = False
         self._slash_runner = SlashCommandRunner(self._runtime, settings)
         self._log = logger.bind(src="acp.agent")
+
+        # Whole-turn guard (xero8): a hung LLM call must not run forever.
+        self._prompt_timeout = get_prompt_timeout(
+            _setting(settings, "acp_prompt_timeout")
+        )
+        config_dir = _setting(settings, "config_dir")
+        self._prompt_recorder = PromptRecorder(
+            Path(config_dir) / "log" / "acp_prompt.log" if config_dir else None
+        )
+        self._log.info(
+            "ACP prompt guard armed: {}s -> {}",
+            self._prompt_timeout,
+            getattr(self._prompt_recorder.path, "as_posix", lambda: "off")(),
+        )
 
     def _new_root_task(self, task_id: str | None = None) -> Task:
         """Create a root task; use ``task_id`` when provided, else generate one."""
@@ -789,30 +823,79 @@ class AipyAcpAgent(acp.Agent):
         task.event_bus.add_listener(observer)
         self._cancelled.discard(session_id)
 
+        started_at = time.monotonic()
+        stop_reason = "end_turn"
+        timed_out = False
+        error_text: str | None = None
         try:
-            # Task.run is a synchronous blocking call; offload it to a thread
-            # pool to keep the event loop responsive.
-            await asyncio.to_thread(task.run, instruction)
-        except Exception as e:
-            self._log.exception("Task.run failed for session {}", session_id)
             try:
-                error_msg_id = str(uuid.uuid4())
-                await self._conn.session_update(
-                    session_id,
-                    AgentMessageChunk(
-                        session_update="agent_message_chunk",
-                        content=text_block(f"[error] {e}"),
-                        field_meta={"messageId": error_msg_id},
-                    ),
+                # Task.run is a synchronous blocking call; offload it to a
+                # thread pool and bound the whole turn (xero8), so a hung LLM
+                # request cannot run until the client kills the process.
+                await run_guarded(
+                    task.run,
+                    args=(instruction,),
+                    timeout=self._prompt_timeout,
+                    on_timeout=lambda: self._on_prompt_timeout(session_id, task),
                 )
-            except Exception:
-                pass
+            except PromptTimeoutError:
+                timed_out = True
+                stop_reason = "cancelled"
+                self._log.warning(
+                    "Prompt timed out for session {} after {}s",
+                    session_id,
+                    self._prompt_timeout,
+                )
+                try:
+                    await self._conn.session_update(
+                        session_id,
+                        AgentMessageChunk(
+                            session_update="agent_message_chunk",
+                            content=text_block(
+                                f"[timeout] 本轮执行超过 {self._prompt_timeout:.0f}s 未结束，"
+                                "已中止本轮；任务状态已保存，可直接发送新消息继续。"
+                            ),
+                            field_meta={"messageId": str(uuid.uuid4())},
+                        ),
+                    )
+                except Exception:
+                    pass
+            except Exception as e:
+                stop_reason = "error"
+                error_text = str(e)
+                self._log.exception("Task.run failed for session {}", session_id)
+                try:
+                    error_msg_id = str(uuid.uuid4())
+                    await self._conn.session_update(
+                        session_id,
+                        AgentMessageChunk(
+                            session_update="agent_message_chunk",
+                            content=text_block(f"[error] {e}"),
+                            field_meta={"messageId": error_msg_id},
+                        ),
+                    )
+                except Exception:
+                    pass
         finally:
             try:
                 task.event_bus.remove_listener(observer)
             except Exception:
                 pass
             await observer.aclose()
+            try:
+                model = task.client.current.model
+            except Exception:
+                model = None
+            self._prompt_recorder.record(
+                session_id=session_id,
+                model=model,
+                instruction=instruction[:160],
+                elapsed=round(time.monotonic() - started_at, 2),
+                timeout=self._prompt_timeout,
+                stop_reason=stop_reason,
+                timed_out=timed_out,
+                error=error_text,
+            )
 
         last_step = task.steps[-1] if task.steps else None
         try:
@@ -838,6 +921,14 @@ class AipyAcpAgent(acp.Agent):
         )
 
     # ----------------------------------------------------------------- cancel
+    def _on_prompt_timeout(self, session_id: str, task: Any) -> None:
+        """Turn-guard hook: mark the turn cancelled and ask the task to stop."""
+        self._cancelled.add(session_id)
+        try:
+            task.stop()
+        except Exception:
+            self._log.exception("Failed to stop task after prompt timeout")
+
     async def cancel(self, session_id: str, **kwargs: Any) -> None:
         """Handle a client cancel request: mark + call ``Task.stop()``.
 
