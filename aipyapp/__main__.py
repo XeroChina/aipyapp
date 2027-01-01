@@ -22,7 +22,7 @@ logger.add(
     filter=lambda record: 'task_id' not in record["extra"]
 )
 
-def parse_args():
+def parse_args(argv=None):
     import argparse
     config_help_message = (
         f"Specify the configuration directory.\nDefaults to {CONFIG_DIR} if not provided."
@@ -45,6 +45,16 @@ def parse_args():
 
     # sync 子命令 - 不需要 style/role
     subparsers.add_parser('sync', help='Sync content from trustoken')
+
+    # login / logout / whoami - 直接管理 llm.json，不触发配置向导
+    login_parser = subparsers.add_parser('login', help='Bind/login and save credential to llm.json')
+    login_parser.add_argument('--token', default=None, help='Set API key directly (skip interactive binding)')
+    login_parser.add_argument('--provider', default='Trustoken', help='Provider key in llm.json (default: Trustoken)')
+
+    logout_parser = subparsers.add_parser('logout', help='Clear local credential in llm.json (does not revoke server token)')
+    logout_parser.add_argument('--provider', default='Trustoken', help='Provider key in llm.json (default: Trustoken)')
+
+    subparsers.add_parser('whoami', help='Show current provider and masked key')
 
     # python 子命令 - 继承 common_args
     subparsers.add_parser('python', help='Python mode', parents=[common_args])
@@ -69,7 +79,7 @@ def parse_args():
     acp_parser = subparsers.add_parser('acp', help='ACP mode - Agent Client Protocol stdio server')
     acp_parser.add_argument('--log-file', default=None, help='Log file path (default: <config-dir>/log/acp_bridge.log)')
     
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 def ensure_pkg(pkg):
     try:
@@ -122,6 +132,41 @@ def handle_update(args):
 def handle_sync(conf, args):
     """处理 sync 命令"""
     conf.fetch_config()
+
+def handle_account(args):
+    """处理 login / logout / whoami（只读写 llm.json）"""
+    from .aipy import account
+
+    cfg_dir = args.config_dir
+    path = account.llm_path(cfg_dir)
+    if args.command == 'whoami':
+        info = account.whoami(cfg_dir)
+        if not info['configured']:
+            print(f"❌ 未配置可用 LLM（{path}）")
+            return 1
+        print(f"Provider : {info['name']}")
+        print(f"Type     : {info['type']}")
+        print(f"Model    : {info['model'] or '(default)'}")
+        print(f"Base URL : {info['api_base'] or '(default)'}")
+        print(f"API Key  : {info['masked_key']}")
+        print(f"Config   : {path}")
+        return 0
+
+    try:
+        if args.command == 'login':
+            res = account.login(cfg_dir, token=args.token, provider=args.provider)
+            print(f"✅ 已登录 {res['provider']}（{res['masked_key']}）→ {res['path']}")
+        else:
+            res = account.logout(cfg_dir, provider=args.provider)
+            if res['changed']:
+                print(f"✅ 已清除本地 {res['provider']} 凭据 → {res['path']}")
+            else:
+                print(f"ℹ️  llm.json 中没有 {res['provider']} 条目（无需登出）")
+    except Exception as e:
+        print(f"❌ {type(e).__name__}: {e}")
+        return 1
+    print("提示：运行中的 AionUI / aipy 进程需完全重启后才会生效；登出不会吊销服务端 token。")
+    return 0
 
 def init_settings(conf, args):
     settings = conf.get_config()
@@ -205,6 +250,8 @@ def main():
         conf = ConfigManager(args.config_dir)
         handle_sync(conf, args)
         return
+    elif args.command in ('login', 'logout', 'whoami'):
+        sys.exit(handle_account(args))
     
     # 验证 run 命令参数
     if args.command == 'run':
