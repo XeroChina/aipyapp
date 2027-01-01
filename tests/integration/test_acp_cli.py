@@ -91,13 +91,16 @@ class _Bridge:
             await self.proc.wait()
 
 
-async def _spawn(tmpdir: Path) -> _Bridge:
+async def _spawn(tmpdir: Path, extra_env: dict[str, str] | None = None) -> _Bridge:
     tmpdir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     env["PYTHONUTF8"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
     env["AIPY_ACP_STUB"] = "1"
     env.setdefault("NO_PROXY", "127.0.0.1,localhost")
+    env.pop("AIPY_ACP_LOAD_STRICT", None)
+    if extra_env:
+        env.update(extra_env)
     stderr_path = tmpdir / "stderr.log"
     stderr_fp = open(stderr_path, "wb")
     proc = await asyncio.create_subprocess_exec(
@@ -200,12 +203,32 @@ async def test_acp_session_load_replays_history(tmp_path: Path) -> None:
         resp2 = await asyncio.wait_for(bridge2.conn.prompt([text_block("third")], sid), timeout=30)
         assert resp2.stop_reason == "end_turn"
         text2 = bridge2.client.text_since(mark2)
-        assert "[stub] turn 3 | you said: third" in text2
+        assert "[stub] turn 2 | you said: third" in text2  # turn 1 was restored from disk
+        assert "[stub] context turns=2" in text2
 
+        # Unknown session id: default is to recover (recreate an empty task
+        # under the same id) so a client conversation survives an agent
+        # restart; AIPY_ACP_LOAD_STRICT=1 restores spec-strict behaviour.
+        mark3 = bridge2.client.mark()
+        recovered = await asyncio.wait_for(
+            bridge2.conn.load_session(cwd=str(tmp_path), session_id="does-not-exist"),
+            timeout=15,
+        )
+        assert recovered is not None
+        await bridge2.client.wait_for(
+            mark3,
+            lambda ups: any("无法恢复" in _update_text(u) for _, u in ups),
+        )
+    finally:
+        await bridge2.close()
+
+    bridge3 = await _spawn(tmp_path, extra_env={"AIPY_ACP_LOAD_STRICT": "1"})
+    try:
+        await _initialize(bridge3)
         with pytest.raises(Exception):
             await asyncio.wait_for(
-                bridge2.conn.load_session(cwd=str(tmp_path), session_id="does-not-exist"),
+                bridge3.conn.load_session(cwd=str(tmp_path), session_id="does-not-exist"),
                 timeout=15,
             )
     finally:
-        await bridge2.close()
+        await bridge3.close()

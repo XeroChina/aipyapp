@@ -28,7 +28,18 @@ Design
 * Turns are serialised through one global asyncio lock because aipy's
   ``Task.run`` calls ``os.chdir`` and manipulates process-wide state.
 * stdout is reserved for the ACP protocol: everything else (aipy prints,
-  loguru, etc.) is redirected to stderr or a log file.
+  loguru, etc.) is redirected to stderr or a log file.  ``sys.__stdout__`` is
+  redirected too, because aipy's ``@restore_output`` helpers (``show_image``,
+  ``install_packages``, ``get_env``) temporarily swap ``sys.stdout`` back to
+  it; ``show_image`` is additionally patched to not draw ANSI art at all.
+* On Windows every child process is placed in its own Job Object so that
+  ``subprocess`` timeouts (and cancel) kill the whole process tree -- scoop
+  shims and ``cmd`` wrappers otherwise leave the real program holding the
+  pipes and ``communicate()`` blocks forever.
+* ``session/cancel`` force-interrupts the running turn: aipy's ``Task.stop()``
+  only sets a flag that aipy never checks, so the bridge terminates live child
+  processes and injects an async exception into the worker thread running
+  ``Task.run``.
 
 Usage
 -----
@@ -47,10 +58,12 @@ import argparse
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
 import uuid
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -58,9 +71,25 @@ from typing import Any, Callable, Optional
 # --------------------------------------------------------------------------
 # stdout guard: keep the real stdout for the protocol only, before any aipy
 # import has a chance to print banners / MCP progress to sys.stdout.
+# sys.__stdout__ is redirected as well: aipy's @restore_output (used by
+# show_image / install_packages / get_env / input) swaps sys.stdout back to
+# sys.__stdout__ while it runs, which would otherwise write raw ANSI / pip
+# output into the ACP JSON-RPC stream.
+# Finally fd 1 itself is pointed at stderr and the protocol keeps a private
+# duplicate of the original stdout: anything a code block spawns
+# (subprocess.run without capture_output, os.system, ...) inherits fd 1 and
+# can no longer corrupt the JSON-RPC channel.
 # --------------------------------------------------------------------------
 _REAL_STDOUT = sys.stdout
+_PROTO_STREAM: Any = None
+try:
+    _PROTO_FD = os.dup(_REAL_STDOUT.fileno())
+    _PROTO_STREAM = os.fdopen(_PROTO_FD, "wb", buffering=0)
+    os.dup2(2, 1)  # fd 1 (stdout) -> stderr; children inherit stderr
+except Exception:  # pragma: no cover - exotic stdio setups
+    _PROTO_STREAM = None
 sys.stdout = sys.stderr
+sys.__stdout__ = sys.stderr
 
 from loguru import logger  # noqa: E402
 
@@ -115,8 +144,9 @@ class _StdoutTransport(asyncio.BaseTransport):
         if self._closing:
             return
         try:
-            self._stream.buffer.write(data)
-            self._stream.buffer.flush()
+            buf = getattr(self._stream, "buffer", self._stream)
+            buf.write(data)
+            buf.flush()
         except Exception:  # broken pipe etc.
             logger.exception("failed writing ACP frame to stdout")
 
@@ -184,7 +214,7 @@ async def make_stdio_streams(limit: int = 50 * 1024 * 1024) -> tuple[asyncio.Str
 
     threading.Thread(target=_feed, name="acp-stdin-feeder", daemon=True).start()
     proto = _WritePipeProtocol()
-    transport = _StdoutTransport(_REAL_STDOUT)
+    transport = _StdoutTransport(_PROTO_STREAM if _PROTO_STREAM is not None else _REAL_STDOUT)
     writer = asyncio.StreamWriter(transport, proto, None, loop)  # type: ignore[arg-type]
     return reader, writer
 
@@ -200,6 +230,7 @@ class SessionState:
     cwd: str = ""
     cancel_requested: bool = False
     pump: Optional[asyncio.Task] = None
+    worker_thread_id: Optional[int] = None
 
 
 # --------------------------------------------------------------------------
@@ -402,6 +433,13 @@ def _aipy_display_plugin_class() -> type:
             detail = f"{msg}: {exc}" if exc is not None else str(msg)
             self._emit(update_agent_message_text(f"\n\n⚠️ aipy 内部错误: {detail}\n"))
 
+        def on_show_image(self, event: Any) -> None:
+            # aipy's show_image is patched in ACP mode to only emit this event
+            # (no ANSI art to stdout); surface the target as a text update.
+            target = getattr(event, "path", None) or getattr(event, "url", None)
+            if target:
+                self._emit(update_agent_message_text(f"\n\n🖼 图片: {target}\n"))
+
     return AipyACPDisplay
 
 
@@ -451,6 +489,220 @@ def _persist_task(task: Any, target: Optional[Path] = None) -> bool:
 
 
 # --------------------------------------------------------------------------
+# Turn cancellation / child-process control
+# --------------------------------------------------------------------------
+class TurnCancelled(BaseException):
+    """Raised inside a prompt worker thread to abort a running ``Task.run()``.
+
+    It derives from BaseException so aipy's per-block ``except Exception``
+    handlers do not swallow it; ``prompt()`` catches it explicitly.
+    """
+
+
+def _raise_in_thread(thread_id: int, exc_type: type) -> bool:
+    """Schedule ``exc_type`` to be raised in the thread with ``thread_id``."""
+    try:
+        import ctypes
+
+        res = ctypes.pythonapi.PyThreadState_SetAsyncExc(
+            ctypes.c_ulong(int(thread_id)), ctypes.py_object(exc_type)
+        )
+        if res > 1:  # should not happen: undo to avoid corrupting other threads
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(int(thread_id)), None)
+            return False
+        return res == 1
+    except Exception:
+        logger.exception("failed to inject {} into thread {}", exc_type, thread_id)
+        return False
+
+
+_LIVE_POPEN: "weakref.WeakSet[Any]" = weakref.WeakSet()
+
+
+def _kill_live_children() -> int:
+    """Terminate process trees of children still running (best effort)."""
+    killed = 0
+    for proc in list(_LIVE_POPEN):
+        try:
+            if proc.poll() is None:
+                proc.kill()
+                killed += 1
+        except Exception:
+            pass
+    return killed
+
+
+def _install_windows_tree_kill() -> bool:
+    """On Windows patch ``subprocess.Popen`` so ``kill()`` kills the whole tree.
+
+    ``subprocess.run(..., timeout=...)`` calls ``Popen.kill()`` and then waits
+    (without a timeout) for the stdout/stderr pipes to close.  If the child is
+    a launcher (scoop shim, ``cmd.exe``, a wrapper script) that spawned the
+    real program, killing only the launcher leaves the grandchild holding the
+    pipe handles and ``communicate()`` blocks forever — the timeout silently
+    never returns.  Putting every child into its own Job Object and
+    terminating the job kills all descendants.
+
+    Returns True when the patch is (already) installed.
+    """
+    if os.name != "nt":
+        return False
+    if getattr(subprocess.Popen, "_aipy_tree_kill", False):
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except Exception:
+        return False
+
+    class _IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            (name, ctypes.c_uint64)
+            for name in (
+                "ReadOperationCount",
+                "WriteOperationCount",
+                "OtherOperationCount",
+                "ReadTransferCount",
+                "WriteTransferCount",
+                "OtherTransferCount",
+            )
+        ]
+
+    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64),
+            ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", _IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+        k32.SetInformationJobObject.restype = wintypes.BOOL
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.TerminateJobObject.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+    except Exception:
+        return False
+
+    _KILL_ON_CLOSE = 0x2000
+    _EXTENDED_LIMIT_INFO = 9
+
+    def _new_job(proc_handle: int) -> int:
+        job = k32.CreateJobObjectW(None, None)
+        if not job:
+            return 0
+        try:
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = _KILL_ON_CLOSE
+            ok = k32.SetInformationJobObject(
+                job, _EXTENDED_LIMIT_INFO, ctypes.byref(info), ctypes.sizeof(info)
+            )
+            if not ok:
+                k32.CloseHandle(job)
+                return 0
+            if not k32.AssignProcessToJobObject(job, proc_handle):
+                # e.g. already inside a non-nestable job: fall back to plain kill
+                k32.CloseHandle(job)
+                return 0
+        except Exception:
+            k32.CloseHandle(job)
+            return 0
+        return job
+
+    class _TreeKillPopen(subprocess.Popen):
+        _aipy_job = 0
+
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            handle = getattr(self, "_handle", None)
+            job = _new_job(int(handle)) if handle else 0
+            self._aipy_job = job
+            if job:
+                weakref.finalize(self, k32.CloseHandle, job)
+            _LIVE_POPEN.add(self)
+
+        def _terminate_tree(self) -> None:
+            job = getattr(self, "_aipy_job", 0)
+            if job:
+                self._aipy_job = 0
+                try:
+                    k32.TerminateJobObject(job, 1)
+                except Exception:
+                    pass
+
+        def kill(self) -> None:
+            self._terminate_tree()
+            try:
+                super().kill()
+            except OSError:
+                pass
+
+        def terminate(self) -> None:
+            self._terminate_tree()
+            try:
+                super().terminate()
+            except OSError:
+                pass
+
+    _TreeKillPopen._aipy_tree_kill = True  # type: ignore[attr-defined]
+    subprocess.Popen = _TreeKillPopen  # type: ignore[misc, assignment]
+    return True
+
+
+def _patch_aipy_runtime_for_acp() -> bool:
+    """Stop aipy's ``show_image`` from drawing ANSI art in ACP mode.
+
+    ``CliPythonRuntime.show_image`` is decorated with ``@restore_output`` (which
+    runs with ``sys.stdout`` restored to the real stdout) and calls
+    ``term_image.Image.draw()`` — a 24-bit colour block rendering that ends up
+    in the ACP JSON-RPC stream and breaks the client parser.  Replace it with a
+    pure event emit; the display plugin turns the event into a text update.
+    """
+    try:
+        from aipyapp.aipy import runtime as runtime_mod
+    except Exception:
+        logger.exception("cannot import aipy runtime to patch show_image")
+        return False
+    cls = getattr(runtime_mod, "CliPythonRuntime", None)
+    if cls is None:
+        return False
+    if getattr(cls.show_image, "_aipy_acp_patched", False):
+        return True
+
+    def show_image(self: Any, path: str = None, url: str = None) -> None:  # type: ignore[no-untyped-def]
+        try:
+            self.task.emit("show_image", path=path, url=url)
+        except Exception:
+            logger.exception("show_image event emit failed")
+
+    show_image._aipy_acp_patched = True  # type: ignore[attr-defined]
+    cls.show_image = show_image  # type: ignore[assignment]
+    return True
+
+
+# --------------------------------------------------------------------------
 # Backends
 # --------------------------------------------------------------------------
 class AipyBackend:
@@ -474,6 +726,7 @@ class AipyBackend:
         self.display_manager.register_plugin(_aipy_display_plugin_class())
         self.display_manager.set_style("acp_bridge")
         self._create_lock = threading.Lock()
+        _patch_aipy_runtime_for_acp()
 
     @staticmethod
     def _build_settings(config_dir: Optional[str] = None) -> Any:
@@ -599,10 +852,12 @@ class AipyBackend:
         task = state.task
 
         def _work() -> Any:
+            state.worker_thread_id = threading.get_ident()
             prev_cwd = os.getcwd()
             try:
                 return task.run(text)
             finally:
+                state.worker_thread_id = None
                 try:
                     os.chdir(prev_cwd)
                 except OSError:
@@ -896,6 +1151,10 @@ class AipyACPAgent:
                 pass
             try:
                 await self.backend.run_prompt(state, text)
+            except TurnCancelled:
+                state.cancel_requested = True
+                logger.info("prompt: turn interrupted by cancel for session {}", session_id)
+                state.queue.put_nowait(update_agent_message_text("\n\n⏹ 已取消当前回合。\n"))
             except asyncio.CancelledError:
                 state.cancel_requested = True
                 raise
@@ -916,6 +1175,33 @@ class AipyACPAgent:
             state.task.stop()
         except Exception:
             logger.exception("task.stop() failed")
+        self._abort_running_turn(state)
+
+    @staticmethod
+    def _abort_running_turn(state: SessionState) -> None:
+        """Force-interrupt the running turn.
+
+        aipy's ``Task.stop()`` only sets a flag exposed as ``utils.should_stop()``
+        and never checks it between rounds, so a code block / LLM call that is
+        already running keeps blocking until the client kills the whole process.
+
+        1. Terminate live child processes (git, pip, browsers, ...) so a blocked
+           ``subprocess`` wait/communicate returns instead of blocking forever.
+        2. Inject ``TurnCancelled`` into the worker thread running ``Task.run`` so
+           Python-level blocking (LLM read loops, sleeps in loops) unwinds.
+        3. If the thread is stuck in a C call it cannot be interrupted at all;
+           the client can still fall back to killing the agent process.
+        """
+        killed = _kill_live_children()
+        worker = state.worker_thread_id
+        injected = _raise_in_thread(worker, TurnCancelled) if worker else False
+        logger.info(
+            "cancel: session {} -> killed_children={} injected={} worker_thread={}",
+            state.session_id,
+            killed,
+            injected,
+            worker,
+        )
 
 
 # --------------------------------------------------------------------------
@@ -931,6 +1217,10 @@ async def _amain(args: argparse.Namespace) -> None:
     else:
         default_log = Path.home() / ".aipyapp" / "log" / "acp_bridge.log"
     setup_logging(log_file or default_log)
+
+    # Make subprocess timeouts / cancels terminate the whole process tree (Windows).
+    tree_kill = _install_windows_tree_kill()
+    logger.info("process-tree kill installed: {}", tree_kill)
 
     stub_mode = args.stub or os.environ.get("AIPY_ACP_STUB") == "1"
     backend: Any = "stub" if stub_mode else "aipy"
