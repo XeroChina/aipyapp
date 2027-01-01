@@ -22,7 +22,10 @@ from typing import Any
 from loguru import logger
 
 import acp
-from acp import start_tool_call, text_block, tool_content, update_tool_call
+try:
+    from acp import start_tool_call, text_block, tool_content, update_tool_call
+except ImportError:  # published SDK (1.1.x) lacks these helpers
+    from .compat import start_tool_call, text_block, tool_content, update_tool_call
 from acp.schema import AgentMessageChunk, AgentThoughtChunk
 
 from .sandbox_postprocess import enrich_tool_result_if_sandbox_blocked

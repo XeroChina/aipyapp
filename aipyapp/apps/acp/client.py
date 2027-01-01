@@ -39,7 +39,11 @@ from pathlib import Path
 from typing import Any
 
 import acp
-from acp import spawn_agent_process, text_block
+from acp import spawn_agent_process
+try:
+    from acp import text_block
+except ImportError:  # published SDK (1.1.x) lacks this helper
+    from .compat import text_block
 from acp.schema import (
     AllowedOutcome,
     ClientCapabilities,

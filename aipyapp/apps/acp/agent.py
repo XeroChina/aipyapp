@@ -24,11 +24,14 @@ from acp import (
     NewSessionResponse,
     PromptResponse,
     SetSessionConfigOptionResponse,
-    start_tool_call,
-    text_block,
-    tool_content,
-    update_tool_call,
 )
+
+# The published agent-client-protocol SDK ships the schema models but not these
+# four helpers (only the private AiPy Pro SDK does); fall back to compat.
+try:
+    from acp import start_tool_call, text_block, tool_content, update_tool_call
+except ImportError:  # pragma: no cover - depends on installed SDK
+    from .compat import start_tool_call, text_block, tool_content, update_tool_call
 from acp.schema import (
     AgentCapabilities,
     AgentMessageChunk,

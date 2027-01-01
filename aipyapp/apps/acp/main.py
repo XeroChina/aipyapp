@@ -101,12 +101,68 @@ def main(settings):
         raise
 
 
+class _StdoutSplitProxy:
+    """sys.stdout stand-in: text -> stderr, binary buffer -> real stdout."""
+
+    def __init__(self, buffer, text_target):
+        self.buffer = buffer
+        self._text = text_target
+
+    def write(self, s):
+        return self._text.write(s)
+
+    def writelines(self, lines):
+        return self._text.writelines(lines)
+
+    def flush(self):
+        try:
+            self._text.flush()
+        except Exception:
+            pass
+
+    def isatty(self):
+        return False
+
+    def fileno(self):
+        return self._text.fileno()
+
+    @property
+    def encoding(self):
+        return getattr(self._text, "encoding", "utf-8")
+
+    @property
+    def errors(self):
+        return getattr(self._text, "errors", "replace")
+
+
 def _redirect_stdout_to_stderr():
-    """Point ``sys.stdout`` at stderr so stray writes never reach the stream."""
+    """Route stray text output to stderr; keep ACP frames on the real stdout.
+
+    The published SDK's Windows stdio transport writes frames through
+    ``sys.stdout.buffer`` at runtime (``acp.stdio._StdoutTransport``).
+    Re-pointing ``sys.stdout`` at stderr made every JSON-RPC response land on
+    stderr, so clients never saw the initialize result.  On Windows we keep a
+    binary buffer to the original stdout for the transport, while text writes
+    and fd-1 writes (``print``, ``os.write(1, ...)``, C extensions) go to
+    stderr.
+    """
     try:
         sys.stdout.flush()
     except Exception:
         pass
+    if os.name == "nt":
+        try:
+            real_out_fd = os.dup(1)
+        except Exception:
+            real_out_fd = None
+        try:
+            os.dup2(2, 1)
+        except Exception:
+            pass
+        if real_out_fd is not None:
+            buffer = os.fdopen(real_out_fd, "wb", buffering=0)
+            sys.stdout = _StdoutSplitProxy(buffer, sys.stderr)
+            return
     try:
         fd = sys.stderr.fileno()
         sys.stdout = os.fdopen(os.dup(fd), "w", encoding="utf-8", errors="replace")
