@@ -254,10 +254,16 @@ def _result_to_tool_output(result: Any) -> tuple[str, str]:
     except Exception:
         has_error = bool(getattr(result, "errstr", None) or getattr(result, "traceback", None))
     parts: list[str] = []
-    for attr in ("stdout", "stderr", "errstr", "traceback"):
+    for attr in ("stdout", "stderr", "errstr", "traceback", "feedback"):
         val = getattr(result, attr, None)
         if val:
-            label = {"stdout": "stdout", "stderr": "stderr", "errstr": "error", "traceback": "traceback"}[attr]
+            label = {
+                "stdout": "stdout",
+                "stderr": "stderr",
+                "errstr": "error",
+                "traceback": "traceback",
+                "feedback": "analysis",
+            }[attr]
             parts.append(f"[{label}]\n{val}")
     output = _truncate("\n".join(parts)) or "(no output)"
     return ("failed" if has_error else "completed"), output
@@ -448,6 +454,19 @@ def _aipy_display_plugin_class() -> type:
             self._emit(
                 update_agent_message_text(
                     f"\n\n⏹ 任务已按请求停止（完成 {rounds if rounds is not None else '?'} 轮）。\n"
+                )
+            )
+
+        def on_max_rounds_reached(self, event: Any) -> None:
+            # Step.run exhausted max_rounds while the model still wanted to
+            # continue (previously silent).  Say so explicitly so the user does
+            # not mistake the truncated result for a finished task.
+            rounds = getattr(event, "rounds", None)
+            limit = getattr(event, "max_rounds", None)
+            self._emit(
+                update_agent_message_text(
+                    f"\n\n⚠️ 已达到最大轮次上限（{rounds if rounds is not None else '?'}/"
+                    f"{limit if limit is not None else '?'} 轮），自动执行已停止。\n"
                 )
             )
 

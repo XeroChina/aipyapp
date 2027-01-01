@@ -103,6 +103,14 @@ class DisplayProtocol(Protocol):
         """显示图片事件处理"""
         pass
 
+    def on_task_stopped(self, event: Event):
+        """Task.stop() was honoured between rounds."""
+        pass
+
+    def on_max_rounds_reached(self, event: Event):
+        """Step hit max_rounds while the model still wanted to continue."""
+        pass
+
 class DisplayPlugin(DisplayProtocol, Plugin):
     """显示效果插件基类"""
     def __init__(self, console: Any, quiet: bool = False):

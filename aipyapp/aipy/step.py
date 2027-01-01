@@ -224,6 +224,17 @@ class Step:
             else:
                 round.system_feedback = message_storage.store(system_feedback)
                 user_message = round.system_feedback
+        else:
+            # The while condition turned false: max_rounds was exhausted while
+            # the model still wanted to continue.  This used to stop silently;
+            # emit an event so clients can tell "hit the limit" from "done".
+            self.log.warning("Step reached max_rounds={} without finishing", max_rounds)
+            self.task.emit(
+                'max_rounds_reached',
+                step=len(self.task.steps),
+                rounds=len(self['rounds']),
+                max_rounds=max_rounds,
+            )
 
         self['end_time'] = time.time()
         return response

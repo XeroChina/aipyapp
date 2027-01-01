@@ -73,6 +73,10 @@ class Rule(ABC):
         """
         pass
 
+    def reset(self) -> None:
+        """Called before each compile so stateful rules start clean."""
+        pass
+
 
 class ForbiddenImportRule(Rule):
     """检查和移除禁止的导入"""
@@ -154,6 +158,111 @@ class ForbiddenImportRule(Rule):
         return node, issue
 
 
+class DangerousCallRule(Rule):
+    """Flag risky calls (os.system / shutil.rmtree / shell=True).
+
+    These are *warnings*, not fixes: the node is returned unchanged, the code
+    still runs, and the finding is surfaced to the LLM via
+    ``get_feedback_for_llm`` so it can reconsider the approach.  ``eval`` /
+    ``exec`` are deliberately not flagged (too many legitimate uses in a
+    code-execution agent, and they would drown the useful warnings).
+    """
+
+    # issue_type used for all issues produced by this rule
+    ISSUE_TYPE = 'dangerous_call'
+
+    def __init__(self):
+        self._os_names = {'os'}
+        self._shutil_names = {'shutil'}
+        self._system_funcs = set()
+        self._rmtree_funcs = set()
+
+    def reset(self) -> None:
+        self._os_names = {'os'}
+        self._shutil_names = {'shutil'}
+        self._system_funcs = set()
+        self._rmtree_funcs = set()
+
+    def apply(self, node: ast.AST) -> Tuple[Optional[ast.AST], Optional[Issue]]:
+        if isinstance(node, ast.Import):
+            self._track_import(node)
+            return node, None
+        if isinstance(node, ast.ImportFrom):
+            self._track_import_from(node)
+            return node, None
+        if isinstance(node, ast.Call):
+            issue = self._check_call(node)
+            if issue is not None:
+                return node, issue
+        return node, None
+
+    def _track_import(self, node: ast.Import) -> None:
+        for alias in node.names:
+            if alias.name == 'os':
+                self._os_names.add(alias.asname or alias.name)
+            elif alias.name == 'shutil':
+                self._shutil_names.add(alias.asname or alias.name)
+
+    def _track_import_from(self, node: ast.ImportFrom) -> None:
+        if node.module == 'os':
+            for alias in node.names:
+                if alias.name == 'system':
+                    self._system_funcs.add(alias.asname or alias.name)
+        elif node.module == 'shutil':
+            for alias in node.names:
+                if alias.name == 'rmtree':
+                    self._rmtree_funcs.add(alias.asname or alias.name)
+
+    def _check_call(self, node: ast.Call) -> Optional[Issue]:
+        func = node.func
+
+        if isinstance(func, ast.Attribute):
+            value = func.value
+            if isinstance(value, ast.Name):
+                if func.attr == 'system' and value.id in self._os_names:
+                    return Issue(
+                        issue_type=self.ISSUE_TYPE,
+                        message=(
+                            '调用了 os.system()：命令经 shell 解释执行，存在注入/误删风险；'
+                            '建议改用 subprocess.run([...], shell=False)'
+                        ),
+                        line_no=node.lineno,
+                        fixable=False,
+                    )
+                if func.attr == 'rmtree' and value.id in self._shutil_names:
+                    return Issue(
+                        issue_type=self.ISSUE_TYPE,
+                        message='调用了 shutil.rmtree()：递归删除目录且不可恢复，请确认目标路径后再执行',
+                        line_no=node.lineno,
+                        fixable=False,
+                    )
+        elif isinstance(func, ast.Name):
+            if func.id in self._system_funcs:
+                return Issue(
+                    issue_type=self.ISSUE_TYPE,
+                    message='调用了 os.system()：命令经 shell 解释执行，存在注入/误删风险；建议改用 subprocess.run([...], shell=False)',
+                    line_no=node.lineno,
+                    fixable=False,
+                )
+            if func.id in self._rmtree_funcs:
+                return Issue(
+                    issue_type=self.ISSUE_TYPE,
+                    message='调用了 shutil.rmtree()：递归删除目录且不可恢复，请确认目标路径后再执行',
+                    line_no=node.lineno,
+                    fixable=False,
+                )
+
+        for kw in node.keywords:
+            if kw.arg == 'shell' and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                return Issue(
+                    issue_type=self.ISSUE_TYPE,
+                    message='调用使用了 shell=True：命令会经 shell 解释，存在注入风险；建议传参数列表并保持 shell=False',
+                    line_no=node.lineno,
+                    fixable=False,
+                )
+        return None
+
+
 class RuleApplier(ast.NodeTransformer):
     """统一的 AST 遍历器，应用所有规则"""
 
@@ -188,6 +297,14 @@ class CodeAnalyzer:
         """注册一个新的检查规则"""
         self.rules.append(rule)
 
+    def _reset_rules(self) -> None:
+        """Reset per-compile state on stateful rules (import aliases etc.)."""
+        for rule in self.rules:
+            try:
+                rule.reset()
+            except Exception:
+                pass
+
     def compile(self, block: "CodeBlock") -> None:
         """
         编译代码块，返回是否成功
@@ -196,6 +313,7 @@ class CodeAnalyzer:
             return
         issues = Issues()
         tree = ast.parse(block.code)
+        self._reset_rules()
         applier = RuleApplier(self.rules, issues)
         tree = applier.visit(tree)
         block.co = compile(tree, block.abs_path or block.name, 'exec')
@@ -215,6 +333,9 @@ class CodeAnalyzer:
             issues: 检测到的问题列表
         """
         issues = Issues()
+        if block.co is not None:
+            # already checked & compiled by an earlier run of this block
+            return issues
         # 步骤 1: 解析代码（同时检查语法）
         try:
             tree = ast.parse(block.code)
@@ -226,9 +347,11 @@ class CodeAnalyzer:
                 line_no=e.lineno,
                 fixable=False
             )
+            self.log.warning(f"Detected issue: {issues.issues[-1]}")
             return issues
 
         # 步骤 2: 一次遍历，应用所有规则
+        self._reset_rules()
         applier = RuleApplier(self.rules, issues)
         tree = applier.visit(tree)
 
@@ -242,6 +365,8 @@ class CodeAnalyzer:
                 fixable=False
             )
             issues.add_issue(issue)
+        for issue in issues.issues:
+            self.log.warning(f"Detected issue: {issue}")
         return issues
 
     def get_feedback_for_llm(self, issues: List[Issue]) -> str:
@@ -259,13 +384,20 @@ class CodeAnalyzer:
 
         # 按问题类型分类
         fixable = [i for i in issues if i.fixable]
-        unfixable = [i for i in issues if not i.fixable]
+        warnings = [i for i in issues if not i.fixable and i.issue_type == DangerousCallRule.ISSUE_TYPE]
+        unfixable = [i for i in issues if not i.fixable and i.issue_type != DangerousCallRule.ISSUE_TYPE]
 
         feedback_lines = ["代码分析反馈："]
 
         if fixable:
             feedback_lines.append("\n✓ 已自动修复的问题：")
             for issue in fixable:
+                line_info = f" (第 {issue.line_no} 行)" if issue.line_no else ""
+                feedback_lines.append(f"  • {issue.message}{line_info}")
+
+        if warnings:
+            feedback_lines.append("\n⚠ 风险提示（代码仍会执行）：")
+            for issue in warnings:
                 line_info = f" (第 {issue.line_no} 行)" if issue.line_no else ""
                 feedback_lines.append(f"  • {issue.message}{line_info}")
 
@@ -280,11 +412,25 @@ class CodeAnalyzer:
                 "\n建议：请改正这些问题，避免下次重复出现相同错误。"
             )
 
+        if warnings:
+            feedback_lines.append(
+                "\n建议：请评估上述调用是否必要，优先改用不经过 shell、可确认/可恢复的安全写法。"
+            )
+
         return "\n".join(feedback_lines)
 
 _code_analyzer = CodeAnalyzer()
 _code_analyzer.register_rule(ForbiddenImportRule())
+_code_analyzer.register_rule(DangerousCallRule())
+
 
 def fix_and_compile(block: CodeBlock) -> Issues:
-    """快捷函数：使用全局分析器修复并编译代码块"""
-    return _code_analyzer.compile(block)
+    """快捷函数：使用全局分析器修复并编译代码块，返回检测到的问题"""
+    return _code_analyzer.compile_with_issues(block)
+
+
+def get_feedback(issues: Issues) -> str:
+    """为 LLM 生成代码分析反馈；没有问题时返回空字符串"""
+    if not issues or not issues.issues:
+        return ""
+    return _code_analyzer.get_feedback_for_llm(issues.issues)

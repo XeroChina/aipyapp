@@ -180,6 +180,19 @@ class TaskStatusEvent(BaseEvent):
     name: Literal["task_status"] = "task_status"
     status: TaskCompleted | TaskCannotContinue = Field(..., title="Status", description="Current task status information")
 
+class TaskStoppedEvent(BaseEvent):
+    """Event fired when Step.run stops because Task.stop() was requested"""
+    name: Literal["task_stopped"] = "task_stopped"
+    step: Optional[int] = Field(None, title="Step", description="Step index that was stopped")
+    rounds: Optional[int] = Field(None, title="Rounds", description="Rounds completed before the stop was honoured")
+
+class MaxRoundsReachedEvent(BaseEvent):
+    """Event fired when a step exhausted max_rounds without finishing"""
+    name: Literal["max_rounds_reached"] = "max_rounds_reached"
+    step: Optional[int] = Field(None, title="Step", description="Step index that hit the limit")
+    rounds: Optional[int] = Field(None, title="Rounds", description="Number of rounds executed")
+    max_rounds: Optional[int] = Field(None, title="Max Rounds", description="Configured max_rounds value")
+
 # ==================== LLM Interaction Events ====================
 
 class RequestStartedEvent(BaseEvent):
