@@ -19,7 +19,7 @@ from aipyapp.exec.python.code_analyzer import (
 )
 from aipyapp.exec.python.executor import PythonExecutor
 from aipyapp.exec.types import PythonResult
-from aipyapp.aipy.toolcalls import ExecToolResult
+from aipyapp.aipy.tools.exec_tool import ExecToolResult
 
 
 class _Runtime:

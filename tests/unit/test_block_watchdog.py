@@ -109,7 +109,9 @@ def test_patch_python_executor_wraps_begin_end(monkeypatch: pytest.MonkeyPatch, 
         return getattr(block, "name")
 
     monkeypatch.setattr(PythonExecutor, "__call__", fake_orig)
-    monkeypatch.setattr(wd, "begin", lambda name: (calls["begin"].append(name), events.append("begin")))
+    monkeypatch.setattr(
+        wd, "begin", lambda name, cancel_event=None: (calls["begin"].append(name), events.append("begin"))
+    )
     def fake_end():
         calls["end"] += 1
         events.append("end")

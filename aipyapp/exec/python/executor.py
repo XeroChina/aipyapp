@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 from ..session_env import in_process_scope
 from ..types import PythonResult
 from .mod_dict import DictModuleImporter
-from .code_analyzer import fix_and_compile
+from .code_analyzer import fix_and_compile, _code_analyzer
 
 INIT_IMPORTS = """
 import os
@@ -276,11 +276,27 @@ class PythonExecutor():
         result = PythonResult()
 
         try:
-            fix_and_compile(block)
+            issues = fix_and_compile(block)
         except SyntaxError as e:
             result.errstr = f"Syntax error: {str(e)}"
             result.traceback = traceback.format_exc()
             return result
+
+        if issues is not None:
+            issue_list = getattr(issues, "issues", issues)
+            syntax = [i for i in issue_list if getattr(i, "issue_type", None) == "syntax_error"]
+            if syntax or block.co is None:
+                # cannot execute without compiled code: report as an error and
+                # skip the analysis feedback (nothing ran)
+                result.errstr = (
+                    syntax[0].message if syntax else "Syntax error: block could not be compiled"
+                )
+                return result
+            # Static-analysis feedback (auto-fixes + risk warnings) is attached
+            # to the result so the LLM sees it in the tool result and can adjust.
+            feedback = _code_analyzer.get_feedback_for_llm(issue_list) if issue_list else ""
+            if feedback:
+                result.feedback = feedback
 
         runtime = self.runtime
         captured_stdout = StringIO()

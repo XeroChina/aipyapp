@@ -78,6 +78,10 @@ class PythonResult(ExecResult):
         default=None,
         description='States of the execution',
     )
+    feedback: str | None = Field(
+        default=None,
+        description='Static-analysis feedback (auto-fixes + risk warnings) for the LLM',
+    )
 
     def has_error(self) -> bool:
         if super().has_error():

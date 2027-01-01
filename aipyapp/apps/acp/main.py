@@ -67,6 +67,26 @@ def main(settings):
         # dependency modules) to stderr so they cannot corrupt the JSON-RPC
         # frames on stdout. The asyncio writer already holds the real stdout fd.
         _redirect_stdout_to_stderr()
+        # Watchdog for in-process Python blocks: a C-level stall would otherwise
+        # hang the agent silently.  On timeout it sets the block's cancel_event,
+        # dumps every thread stack, kills leftover child processes and logs.
+        from aipyapp.cli.block_watchdog import (
+            BlockWatchdog,
+            get_block_timeout,
+            patch_python_executor,
+        )
+
+        timeout = get_block_timeout()
+        if timeout > 0:
+            wd = BlockWatchdog(
+                timeout=timeout,
+                on_timeout=lambda name, elapsed, dump: log.warning(
+                    "python block {} exceeded {}s; stacks dumped to {}", name, elapsed, dump
+                ),
+            )
+            wd.start()
+            patch_python_executor(wd)
+            log.info("python block watchdog armed: {}s", timeout)
         agent = AipyAcpAgent(settings)
         await acp.run_agent(
             agent, input_stream, output_stream, use_unstable_protocol=True
