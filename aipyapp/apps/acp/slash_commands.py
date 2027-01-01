@@ -26,11 +26,83 @@ from pathlib import Path
 from typing import Any
 
 from rich.console import Console
+from rich.table import Table
 
 from ... import T, __respath__
 
 # Terminal-only commands that cannot run in a headless ACP session.
 _ACP_EXCLUDED_COMMANDS = frozenset({"display", "sharehtml"})
+
+
+def _cell_text(cell: Any) -> str:
+    text = getattr(cell, "plain", None)
+    if text is None:
+        text = str(cell)
+    return str(text).replace("|", "\\|").replace("\n", "<br>").strip()
+
+
+def table_to_markdown(table: Table) -> str:
+    """Render a rich ``Table`` as a Markdown table (no width-based truncation).
+
+    Handles both rich layouts: newer versions store cells per column
+    (``column._cells``), older ones per row (``row.cells``).
+    """
+    columns = list(table.columns)
+    headers = [_cell_text(col.header) for col in columns]
+    legacy_rows = getattr(table, "rows", None) or []
+
+    row_count = max(
+        (len(getattr(col, "_cells", None) or []) for col in columns), default=0
+    )
+    if row_count == 0:
+        row_count = sum(1 for row in legacy_rows if getattr(row, "cells", None))
+
+    lines: list[str] = []
+    title = getattr(table, "title", None)
+    if title:
+        lines.append(f"**{_cell_text(title)}**")
+        lines.append("")
+    lines.append("| " + " | ".join(headers) + " |")
+    lines.append("| " + " | ".join("---" for _ in headers) + " |")
+
+    for index in range(row_count):
+        cells: list[str] = []
+        for c_index, col in enumerate(columns):
+            col_cells = getattr(col, "_cells", None)
+            if col_cells is not None and index < len(col_cells):
+                value = col_cells[index]
+            else:
+                row = legacy_rows[index] if index < len(legacy_rows) else None
+                row_cells = getattr(row, "cells", None)
+                value = (
+                    row_cells[c_index]
+                    if row_cells is not None and c_index < len(row_cells)
+                    else ""
+                )
+            cells.append(_cell_text(value))
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
+class _MarkdownConsole(Console):
+    """Console that prints rich ``Table`` objects as Markdown tables.
+
+    ACP clients render agent messages as Markdown; rich's box-drawing tables
+    came out garbled and truncated (80 cols, ``no_wrap``).  Non-table output
+    keeps the normal rich behaviour.
+    """
+
+    def print(self, *objects, **kwargs):
+        if objects and all(isinstance(o, Table) for o in objects):
+            file = self.file
+            for table in objects:
+                file.write(table_to_markdown(table) + "\n")
+            try:
+                file.flush()
+            except Exception:
+                pass
+            return
+        return super().print(*objects, **kwargs)
 
 
 class SlashCommandRunner:
@@ -140,7 +212,7 @@ class SlashCommandRunner:
             ctx.mode = (command.modes or [CommandMode.MAIN])[0]
 
             buffer = StringIO()
-            ctx.console = Console(
+            ctx.console = _MarkdownConsole(
                 file=buffer, force_terminal=False, highlight=False, color_system=None
             )
 
