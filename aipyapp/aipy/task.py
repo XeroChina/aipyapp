@@ -17,6 +17,21 @@ from typing import Any, Dict, List, Union, TYPE_CHECKING
 from pathlib import Path
 from functools import wraps
 from importlib.resources import read_text
+from contextlib import contextmanager
+
+
+@contextmanager
+def _cwd_scope(path):
+    """Temporarily switch the process cwd and always restore it."""
+    prev = Path.cwd()
+    os.chdir(path)
+    try:
+        yield
+    finally:
+        try:
+            os.chdir(prev)
+        except OSError:
+            pass
 
 from pydantic import BaseModel, Field, ValidationError, field_serializer, field_validator
 from loguru import logger
@@ -200,6 +215,10 @@ class Task(Stoppable):
         else:
             self.cwd = parent.cwd / self.task_id
             self.shared_dir = parent.shared_dir
+        try:
+            self.data.blocks.base_dir = str(self.cwd)
+        except Exception:
+            pass
         self.log = self.create_logger()
 
         # safe-delete / sandbox 的会话参数（环境变量名 -> 值），见 aipyapp/exec/session_env.py。
@@ -923,13 +942,17 @@ class Task(Stoppable):
 
         # We MUST create the task directory here because it could be a resumed task.
         self.cwd.mkdir(exist_ok=True, parents=True)
-        os.chdir(self.cwd)
+        try:
+            self.data.blocks.base_dir = str(self.cwd)
+        except Exception:
+            pass
         self._saved = False
 
         step_data = StepData(initial_instruction=user_message, instruction=instruction, title=title)
         step = self.new_step(step_data)
         self.emit('step_started', instruction=instruction, step=len(self.steps), title=title)
-        response = step.run()
+        with _cwd_scope(self.cwd):
+            response = step.run()
         summary = step.get_summary()
         self.emit('step_completed', summary=summary, response=response)
 

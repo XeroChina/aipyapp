@@ -58,6 +58,15 @@ class SubprocessExecutor:
         self.session_env = {}  # 该任务的会话参数，由 BlockExecutor 注入（同一个 dict）
         self.log = logger.bind(src=f'{self.name}_executor')
 
+    def get_cwd(self, block):
+        """Explicit child working directory: the block's task directory."""
+        base_dir = getattr(block, "base_dir", None)
+        if base_dir:
+            from pathlib import Path
+
+            return Path(base_dir)
+        return None
+
     def get_cmd(self, block) -> Optional[str]:
         """获取执行命令"""
         path = block.abs_path
@@ -89,6 +98,7 @@ class SubprocessExecutor:
                 text=False,
                 bufsize=0,
                 env=merged_env(self.session_env),
+                cwd=self.get_cwd(block),
                 start_new_session=os.name != "nt",
             )
             if use_stdin and cp.stdin is not None:
