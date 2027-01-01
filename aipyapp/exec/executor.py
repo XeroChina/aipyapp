@@ -5,7 +5,7 @@ import traceback
 
 from loguru import logger
 
-from .python import PythonRuntime, PythonExecutor
+from .python import PythonRuntime, PythonExecutor, SubprocessPythonExecutor
 from .html import HtmlExecutor
 from .prun import BashExecutor, PowerShellExecutor, AppleScriptExecutor, NodeExecutor, MarkdownExecutor
 from .types import ExecResult
@@ -51,7 +51,10 @@ class BlockExecutor:
             return None 
         
         runtime = self.runtimes.get(lang)
-        executor = EXECUTORS[lang](runtime, settings=self.settings)
+        executor_cls = EXECUTORS[lang]
+        if lang == 'python' and self.settings and self.settings.get('exec_py_mode') == 'subprocess':
+            executor_cls = SubprocessPythonExecutor
+        executor = executor_cls(runtime, settings=self.settings)
         self.executors[lang] = executor
         self.log.info(f'Registered executor for {lang}: {executor}')
         return executor

@@ -470,6 +470,20 @@ def _aipy_display_plugin_class() -> type:
                 )
             )
 
+        def on_block_timeout(self, event: Any) -> None:
+            # SubprocessPythonExecutor (A2 S1) fired a block-level timeout: the
+            # worker's code is past its limit, and the executor is about to give
+            # it a grace period before terminating the worker.  Surface this so
+            # the user is not left staring at silence.
+            name = getattr(event, "block_name", None) or "?"
+            timeout = getattr(event, "timeout", None)
+            self._emit(
+                update_agent_message_text(
+                    f"\n\n⏱ Python 代码块 `{name}` 执行超过 {timeout:.0f}s 仍未结束，"
+                    f"已进入宽限期；若仍无响应将终止该子进程并返回超时错误，会话不受影响。\n"
+                )
+            )
+
     return AipyACPDisplay
 
 
@@ -682,6 +696,9 @@ class AipyBackend:
         # ACP has no interactive approver; enable the install_allowlist gate in
         # CliPythonRuntime.install_packages (P0 follow-up).
         settings["acp_mode"] = True
+        # A2 S1: run Python blocks in a subprocess worker so a C-level hang
+        # (numpy/matplotlib LoadLibraryEx) cannot freeze the ACP bridge.
+        settings["exec_py_mode"] = "subprocess"
         if conf.check_config(gui=True) == "TrustToken":
             from aipyapp.config import LLMConfig
 

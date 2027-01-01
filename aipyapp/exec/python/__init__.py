@@ -1,4 +1,4 @@
 from .runtime import PythonRuntime
-from .executor import PythonExecutor
+from .executor import PythonExecutor, SubprocessPythonExecutor
 
-__all__ = ['PythonRuntime', 'PythonExecutor']
+__all__ = ['PythonRuntime', 'PythonExecutor', 'SubprocessPythonExecutor']

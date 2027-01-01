@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 from ..types import PythonResult
 from .mod_dict import DictModuleImporter
 from .code_analyzer import fix_and_compile, get_feedback
+from .ipc import PythonWorkerClient
 
 INIT_IMPORTS = """
 import os
@@ -66,7 +67,12 @@ class PythonExecutor():
     def globals(self):
         return self._globals
 
-    def __call__(self, block: CodeBlock) -> PythonResult:
+    def _prepare(self, block: CodeBlock):
+        """Compile (with auto-fixes); return ``(error_result, feedback)``.
+
+        Shared by the in-process and subprocess executors so both paths see the
+        same syntax handling, auto-fixes and static-analysis feedback.
+        """
         result = PythonResult()
 
         try:
@@ -74,7 +80,7 @@ class PythonExecutor():
         except SyntaxError as e:
             result.errstr = f"Syntax error: {str(e)}"
             result.traceback = traceback.format_exc()
-            return result
+            return result, None
 
         if issues and issues.issues:
             syntax_errors = [i for i in issues.issues if i.issue_type == 'syntax_error']
@@ -84,12 +90,22 @@ class PythonExecutor():
                 result.errstr = (
                     syntax_errors[0].message if syntax_errors else 'Syntax error: block could not be compiled'
                 )
-                return result
+                return result, None
             # Static-analysis feedback (auto-fixes + risk warnings) is attached
             # to the result so the LLM sees it in the tool result and can adjust.
             feedback = get_feedback(issues)
             if feedback:
                 result.feedback = feedback
+
+        return None, result.feedback
+
+    def __call__(self, block: CodeBlock) -> PythonResult:
+        error_result, feedback = self._prepare(block)
+        if error_result is not None:
+            return error_result
+        result = PythonResult()
+        if feedback:
+            result.feedback = feedback
 
         runtime = self.runtime
         old_stdout, old_stderr = sys.stdout, sys.stderr
@@ -151,3 +167,101 @@ class PythonExecutor():
         else:
             ret = vars if is_json_serializable(vars) else '<filtered>'
         return ret
+
+
+class SubprocessPythonExecutor(PythonExecutor):
+    """Run Python blocks in a separate worker process (xero9 / A2 S1).
+
+    Reuses the parent's compile path (``_prepare``) so syntax handling,
+    auto-fixes and feedback are identical, then marshals the compiled code to
+    a persistent worker.  A C-level hang inside the worker is bounded by the
+    block timeout + tree-kill, and never freezes the agent process.
+    """
+
+    name = 'python'
+
+    def __init__(self, runtime, settings=None):
+        super().__init__(runtime, settings)
+        self._timeout = self._num(settings, 'exec_py_timeout', 120.0)
+        self._grace = self._num(settings, 'exec_py_grace', 30.0)
+        self._client = None
+
+    @staticmethod
+    def _num(settings, key: str, default: float) -> float:
+        if settings is not None:
+            try:
+                return float(settings.get(key, default))
+            except (TypeError, ValueError):
+                pass
+        return default
+
+    def _get_client(self, cwd):
+        if self._client is None:
+            self._client = PythonWorkerClient(
+                cwd=cwd,
+                timeout=self._timeout,
+                grace=self._grace,
+                on_event=self._on_event,
+            )
+        return self._client
+
+    def _on_event(self, event: str, kwargs: dict) -> None:
+        try:
+            task = getattr(self.runtime, 'task', None)
+            if task is not None and hasattr(task, 'emit'):
+                task.emit(event, **kwargs)
+        except Exception:
+            self.log.debug("subprocess executor: event dispatch failed", event=event)
+
+    def _collect_modules(self, current: CodeBlock) -> dict:
+        """Other blocks' compiled code objects, so ``from blocks import x`` works."""
+        modules = {}
+        task = getattr(self.runtime, 'task', None)
+        blocks = getattr(task, 'blocks', None)
+        if blocks is None:
+            return modules
+        try:
+            iterator = iter(blocks)
+        except TypeError:
+            return modules
+        for b in iterator:
+            if getattr(b, 'name', None) == current.name:
+                continue
+            if getattr(b, 'co', None) is None:
+                try:
+                    fix_and_compile(b)
+                except Exception:
+                    pass
+            if getattr(b, 'co', None) is not None:
+                modules[b.name] = b.co
+        return modules
+
+    def __call__(self, block: CodeBlock) -> PythonResult:
+        error_result, feedback = self._prepare(block)
+        if error_result is not None:
+            return error_result
+        result = PythonResult()
+        if feedback:
+            result.feedback = feedback
+
+        task = getattr(self.runtime, 'task', None)
+        cwd = getattr(task, 'cwd', None)
+        modules = self._collect_modules(block)
+        frame = self._get_client(str(cwd) if cwd else None).execute(
+            name=block.name,
+            co=block.co,
+            filename=str(block.abs_path) if block.abs_path else block.name,
+            modules=modules,
+        )
+        result.stdout = frame.get('stdout')
+        result.stderr = frame.get('stderr')
+        result.errstr = frame.get('errstr')
+        result.traceback = frame.get('traceback')
+        states = frame.get('states')
+        result.states = self.filter_result(states) if states else None
+        return result
+
+    def close(self) -> None:
+        if self._client is not None:
+            self._client.close()
+            self._client = None

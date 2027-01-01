@@ -9,6 +9,11 @@ install_allowlist = []
 exec_timeout = 30
 # pip install_packages 的超时（秒）；pip 正常可能需要几十秒到几分钟，独立于 exec_timeout
 install_timeout = 300
+# Python 代码块执行模式：inproc = 与主进程同进程 exec（默认，CLI/GUI）；subprocess = 独立 worker 子进程（ACP 自动启用）
+exec_py_mode = "inproc"
+# Python 子进程模式下的块级超时（秒）与告警后的宽限期（秒）；宽限后仍无响应才终止 worker
+exec_py_timeout = 120
+exec_py_grace = 30
 
 [diagnose]
 api_url = "https://aipy.xxyy.eu.org/"
