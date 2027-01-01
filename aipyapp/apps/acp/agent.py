@@ -66,6 +66,7 @@ from .config_options import (
     MODEL_CONFIG_ID,
     build_config_options,
 )
+from .model_catalog import get_catalog, models_for_client, persist_model
 from .content import prompt_blocks_to_instruction
 from .elicitation import (
     build_askuser_elicitation,
@@ -371,6 +372,30 @@ def step_summary(step) -> dict[str, Any]:
     )
     summary['summary'] = summarys
     return summary
+
+
+def _apply_model_choice(task: Any, value: str, config_dir: Any = None) -> str:
+    """Switch the session's model (catalog hit) or provider name.
+
+    Returns ``"model"`` or ``"provider"``; raises ``invalid_params`` otherwise.
+    """
+    value = value.strip()
+    client = getattr(getattr(task, "client", None), "current", None)
+    models = models_for_client(client) if client is not None else []
+    if models and value in models:
+        client.config.model = value
+        persist_model(config_dir, getattr(client, "name", "") or "", value)
+        sync = getattr(task, "_sync_context_window", None)
+        if callable(sync):
+            try:
+                sync()
+            except Exception:
+                pass
+        return "model"
+    if task.use(value):
+        get_catalog().invalidate()
+        return "provider"
+    raise acp.RequestError.invalid_params(f"unknown model or provider {value!r}")
 
 
 class AipyAcpAgent(acp.Agent):
@@ -1085,9 +1110,10 @@ class AipyAcpAgent(acp.Agent):
                 raise acp.RequestError.invalid_params(
                     f"config option {config_id!r} requires a non-empty string value"
                 )
-            ok = await asyncio.to_thread(task.use, value.strip())
-            if not ok:
-                raise acp.RequestError.invalid_params(f"unknown provider {value!r}")
+            config_dir = (
+                self._settings.get('config_dir') if hasattr(self._settings, 'get') else None
+            )
+            await asyncio.to_thread(_apply_model_choice, task, value.strip(), config_dir)
         elif config_id in (MCP_SYS_CONFIG_ID, MCP_USER_CONFIG_ID):
             if not isinstance(value, bool):
                 raise acp.RequestError.invalid_params(

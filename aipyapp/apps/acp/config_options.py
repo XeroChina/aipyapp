@@ -33,6 +33,7 @@ from acp.schema import (
 )
 
 from ... import T
+from .model_catalog import models_for_client
 
 MODEL_CONFIG_ID = "model"
 MODEL_CONFIG_CATEGORY = "model"
@@ -102,6 +103,26 @@ def build_model_config_option(client_manager: Any, current_name: str | None = No
     names = list(clients.keys())
     if current is not None and current in names:
         names = [current] + [n for n in names if n != current]
+
+    # Prefer a catalog-backed list of concrete models for the active provider;
+    # fall back to the provider-level selector when /models is unavailable.
+    primary = clients[current] if current is not None else clients[names[0]]
+    models = models_for_client(primary)
+    if models:
+        current_model = _client_model(primary)
+        if current_model:
+            ordered = [current_model] + [m for m in models if m != current_model]
+        else:
+            ordered = list(models)
+        return SessionConfigOptionSelect(
+            id=MODEL_CONFIG_ID,
+            name=T("Model"),
+            description=T("Select the LLM model used by this session"),
+            category=MODEL_CONFIG_CATEGORY,
+            type="select",
+            current_value=current_model or ordered[0],
+            options=[SessionConfigSelectOption(value=m, name=m) for m in ordered],
+        )
 
     options = []
     for name in names:
