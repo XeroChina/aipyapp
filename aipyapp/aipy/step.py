@@ -189,6 +189,14 @@ class Step:
 
         response = None
         while len(self['rounds']) < max_rounds:
+            # Honour Task.stop() between rounds: aipy's Stoppable only sets a
+            # flag that nothing used to check, so a cancel request had no
+            # effect until the client killed the whole process.
+            if self.task.is_stopped():
+                self.log.info("Step stopped by user request after {} rounds", len(self['rounds']))
+                self.task.emit('task_stopped', step=len(self.task.steps), rounds=len(self['rounds']))
+                break
+
             # 请求LLM回复
             response = self.request(user_message)
             self.task.emit('parse_reply_completed', response=response)

@@ -21,8 +21,9 @@ EXECUTORS = {executor.name: executor for executor in [
 ]}
 
 class BlockExecutor:
-    def __init__(self, task_id: str):
+    def __init__(self, task_id: str, settings=None):
         self.task_id = task_id
+        self.settings = settings
         self.executors = {}
         self.runtimes = {}
         self.log = logger.bind(src='block_executor', task_id=task_id)
@@ -50,7 +51,7 @@ class BlockExecutor:
             return None 
         
         runtime = self.runtimes.get(lang)
-        executor = EXECUTORS[lang](runtime)
+        executor = EXECUTORS[lang](runtime, settings=self.settings)
         self.executors[lang] = executor
         self.log.info(f'Registered executor for {lang}: {executor}')
         return executor

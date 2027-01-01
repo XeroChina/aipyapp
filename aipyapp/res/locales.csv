@@ -572,3 +572,4 @@ Note: Click the "**Help**" link in the menu bar to contact the **AIPy** official
 "Force compression even if context is small","即使上下文较小也强制压缩","コンテキストが小さくても強制圧縮"
 "Available subcommands","可用子命令","利用可能なサブコマンド"
 "Show current context statistics","显示当前上下文统计","現在のコンテキスト統計を表示"
+"No display to confirm package installation, auto_install={}","无界面确认包安装，按 auto_install={} 处理","「No display to confirm package installation, auto_install={}」"

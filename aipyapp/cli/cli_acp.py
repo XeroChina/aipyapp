@@ -63,7 +63,6 @@ import sys
 import threading
 import time
 import uuid
-import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -440,6 +439,18 @@ def _aipy_display_plugin_class() -> type:
             if target:
                 self._emit(update_agent_message_text(f"\n\n🖼 图片: {target}\n"))
 
+        def on_task_stopped(self, event: Any) -> None:
+            # Step.run noticed Task.stop() between rounds (xero4).  The bridge's
+            # cancel path injects TurnCancelled into the worker thread, so this
+            # event only fires when the stop flag is seen at a round boundary;
+            # still report it so the user sees where the loop actually stopped.
+            rounds = getattr(event, "rounds", None)
+            self._emit(
+                update_agent_message_text(
+                    f"\n\n⏹ 任务已按请求停止（完成 {rounds if rounds is not None else '?'} 轮）。\n"
+                )
+            )
+
     return AipyACPDisplay
 
 
@@ -516,159 +527,22 @@ def _raise_in_thread(thread_id: int, exc_type: type) -> bool:
         return False
 
 
-_LIVE_POPEN: "weakref.WeakSet[Any]" = weakref.WeakSet()
+# Process-tree kill now lives in aipyapp.exec.treekill so EVERY entry point
+# (acp / run / python / GUI / exec.prun) shares one implementation; this
+# module only re-exports it for the cancel path and the tests.
+try:  # pragma: no cover - import path exercised in real installs
+    from aipyapp.exec.treekill import (  # noqa: E402
+        install as _install_windows_tree_kill,
+        kill_live_children as _kill_live_children,
+    )
+except Exception:  # very old aipyapp without the treekill module
+    logger.exception("aipyapp.exec.treekill unavailable; process-tree kill disabled")
 
-
-def _kill_live_children() -> int:
-    """Terminate process trees of children still running (best effort)."""
-    killed = 0
-    for proc in list(_LIVE_POPEN):
-        try:
-            if proc.poll() is None:
-                proc.kill()
-                killed += 1
-        except Exception:
-            pass
-    return killed
-
-
-def _install_windows_tree_kill() -> bool:
-    """On Windows patch ``subprocess.Popen`` so ``kill()`` kills the whole tree.
-
-    ``subprocess.run(..., timeout=...)`` calls ``Popen.kill()`` and then waits
-    (without a timeout) for the stdout/stderr pipes to close.  If the child is
-    a launcher (scoop shim, ``cmd.exe``, a wrapper script) that spawned the
-    real program, killing only the launcher leaves the grandchild holding the
-    pipe handles and ``communicate()`` blocks forever — the timeout silently
-    never returns.  Putting every child into its own Job Object and
-    terminating the job kills all descendants.
-
-    Returns True when the patch is (already) installed.
-    """
-    if os.name != "nt":
-        return False
-    if getattr(subprocess.Popen, "_aipy_tree_kill", False):
-        return True
-    try:
-        import ctypes
-        from ctypes import wintypes
-    except Exception:
+    def _install_windows_tree_kill() -> bool:  # type: ignore[misc]
         return False
 
-    class _IO_COUNTERS(ctypes.Structure):
-        _fields_ = [
-            (name, ctypes.c_uint64)
-            for name in (
-                "ReadOperationCount",
-                "WriteOperationCount",
-                "OtherOperationCount",
-                "ReadTransferCount",
-                "WriteTransferCount",
-                "OtherTransferCount",
-            )
-        ]
-
-    class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
-        _fields_ = [
-            ("PerProcessUserTimeLimit", ctypes.c_int64),
-            ("PerJobUserTimeLimit", ctypes.c_int64),
-            ("LimitFlags", wintypes.DWORD),
-            ("MinimumWorkingSetSize", ctypes.c_size_t),
-            ("MaximumWorkingSetSize", ctypes.c_size_t),
-            ("ActiveProcessLimit", wintypes.DWORD),
-            ("Affinity", ctypes.c_size_t),
-            ("PriorityClass", wintypes.DWORD),
-            ("SchedulingClass", wintypes.DWORD),
-        ]
-
-    class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
-        _fields_ = [
-            ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
-            ("IoInfo", _IO_COUNTERS),
-            ("ProcessMemoryLimit", ctypes.c_size_t),
-            ("JobMemoryLimit", ctypes.c_size_t),
-            ("PeakProcessMemoryUsed", ctypes.c_size_t),
-            ("PeakJobMemoryUsed", ctypes.c_size_t),
-        ]
-
-    try:
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
-        k32.CreateJobObjectW.restype = wintypes.HANDLE
-        k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
-        k32.SetInformationJobObject.restype = wintypes.BOOL
-        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
-        k32.AssignProcessToJobObject.restype = wintypes.BOOL
-        k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
-        k32.TerminateJobObject.restype = wintypes.BOOL
-        k32.CloseHandle.argtypes = [wintypes.HANDLE]
-        k32.CloseHandle.restype = wintypes.BOOL
-    except Exception:
-        return False
-
-    _KILL_ON_CLOSE = 0x2000
-    _EXTENDED_LIMIT_INFO = 9
-
-    def _new_job(proc_handle: int) -> int:
-        job = k32.CreateJobObjectW(None, None)
-        if not job:
-            return 0
-        try:
-            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-            info.BasicLimitInformation.LimitFlags = _KILL_ON_CLOSE
-            ok = k32.SetInformationJobObject(
-                job, _EXTENDED_LIMIT_INFO, ctypes.byref(info), ctypes.sizeof(info)
-            )
-            if not ok:
-                k32.CloseHandle(job)
-                return 0
-            if not k32.AssignProcessToJobObject(job, proc_handle):
-                # e.g. already inside a non-nestable job: fall back to plain kill
-                k32.CloseHandle(job)
-                return 0
-        except Exception:
-            k32.CloseHandle(job)
-            return 0
-        return job
-
-    class _TreeKillPopen(subprocess.Popen):
-        _aipy_job = 0
-
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            super().__init__(*args, **kwargs)
-            handle = getattr(self, "_handle", None)
-            job = _new_job(int(handle)) if handle else 0
-            self._aipy_job = job
-            if job:
-                weakref.finalize(self, k32.CloseHandle, job)
-            _LIVE_POPEN.add(self)
-
-        def _terminate_tree(self) -> None:
-            job = getattr(self, "_aipy_job", 0)
-            if job:
-                self._aipy_job = 0
-                try:
-                    k32.TerminateJobObject(job, 1)
-                except Exception:
-                    pass
-
-        def kill(self) -> None:
-            self._terminate_tree()
-            try:
-                super().kill()
-            except OSError:
-                pass
-
-        def terminate(self) -> None:
-            self._terminate_tree()
-            try:
-                super().terminate()
-            except OSError:
-                pass
-
-    _TreeKillPopen._aipy_tree_kill = True  # type: ignore[attr-defined]
-    subprocess.Popen = _TreeKillPopen  # type: ignore[misc, assignment]
-    return True
+    def _kill_live_children() -> int:  # type: ignore[misc]
+        return 0
 
 
 def _patch_aipy_runtime_for_acp() -> bool:

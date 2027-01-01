@@ -1,6 +1,10 @@
 workdir = 'work'
 share_result = true
 auto_install = true
+# 代码块子进程（bash/powershell/node 等）的默认超时（秒）；treekill 保证超时后整棵进程树被终止
+exec_timeout = 30
+# pip install_packages 的超时（秒）；pip 正常可能需要几十秒到几分钟，独立于 exec_timeout
+install_timeout = 300
 
 [diagnose]
 api_url = "https://aipy.xxyy.eu.org/"

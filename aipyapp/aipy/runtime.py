@@ -28,7 +28,7 @@ def restore_output(func):
 
 class CliPythonRuntime(PythonRuntime):
     def __init__(self, task):
-        super().__init__(envs=task.role.envs, session=task.session)
+        super().__init__(envs=task.role.envs, session=task.session, settings=task.settings)
         self.task = task
         self.gui = task.gui
         self._auto_install = task.settings.get('auto_install')
@@ -149,7 +149,19 @@ class CliPythonRuntime(PythonRuntime):
             prompt = f"{T('If you agree, please enter')} 'y'> "
             ok = self.display.confirm(prompt, auto=self._auto_install)
         else:
-            ok = True
+            # Headless host: there is nobody to ask.  Previously this branch
+            # returned True unconditionally, so a model in ACP/agent mode could
+            # pip-install anything without approval.  Honour the auto_install
+            # setting instead and surface the decision as a warning event.
+            ok = bool(self._auto_install)
+            self.task.emit(
+                'runtime_message',
+                message=T(
+                    "No display to confirm package installation, auto_install={}",
+                    "on" if ok else "off",
+                ),
+                status='warning' if ok else 'error',
+            )
             
         if ok:
             ret = self.ensure_packages(*packages)

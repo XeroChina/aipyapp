@@ -202,7 +202,7 @@ class Task(Stoppable):
         self.prompts = Prompts(features=self.features)
         self.client_manager = manager.client_manager
         self.runtime = CliPythonRuntime(self)
-        self.runner = BlockExecutor(task_id=self.task_id)
+        self.runner = BlockExecutor(task_id=self.task_id, settings=manager.settings)
         self.runner.set_python_runtime(self.runtime)
         self.client = Client(self)
 

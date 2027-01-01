@@ -8,8 +8,9 @@ from .types import ExecResult
 class HtmlExecutor():
     name = 'html'
     
-    def __init__(self, runtime=None):
+    def __init__(self, runtime=None, settings=None):
         self.runtime = runtime
+        self.settings = settings
 
     def __call__(self, block) -> ExecResult:
         abs_path = block.abs_path

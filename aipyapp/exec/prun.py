@@ -9,7 +9,13 @@ from typing import Optional
 
 from loguru import logger
 
+from .treekill import install as _install_treekill
 from .types import ProcessResult
+
+# Ensure the Job Object tree-kill patch is active for every entry point
+# (acp / run / python / GUI), not only the ACP bridge.  Idempotent and a
+# no-op on non-Windows.
+_install_treekill()
 
 
 class SubprocessExecutor:
@@ -17,11 +23,17 @@ class SubprocessExecutor:
 
     name = None
     command = None
-    timeout = 30  # 默认超时时间为10秒
+    timeout = 30  # 默认超时时间（秒），可被 settings['exec_timeout'] 覆盖
 
-    def __init__(self, runtime=None):
+    def __init__(self, runtime=None, settings=None):
         self.runtime = runtime
+        self.settings = settings
         self.log = logger.bind(src=f'{self.name}_executor')
+        if settings is not None:
+            try:
+                self.timeout = int(settings.get('exec_timeout', self.timeout))
+            except (TypeError, ValueError):
+                self.log.warning("invalid exec_timeout in settings, using default {}", self.timeout)
 
     def get_cmd(self, block) -> Optional[str]:
         """获取执行命令"""

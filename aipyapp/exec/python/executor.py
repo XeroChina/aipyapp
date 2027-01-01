@@ -51,8 +51,9 @@ def diff_dicts(dict1, dict2):
 class PythonExecutor():
     name = 'python'
 
-    def __init__(self, runtime):
+    def __init__(self, runtime, settings=None):
         self.runtime = runtime
+        self.settings = settings
         self.log = logger.bind(src='PythonExecutor')
         self._globals = {'__name__': '__main__', 'input': self.runtime.input}
         self.block_importer = DictModuleImporter()
