@@ -40,10 +40,16 @@ def init_settings(conf, args):
         settings['telegram'] = {'token': args.token, 'poll_timeout': args.poll_timeout}
 
     # TODO: remove these lines
-    if conf.check_config(gui=True) == 'TrustToken' and command not in ('acp',):
+    if conf.check_config(gui=True) == 'TrustToken':
+        from pathlib import Path
+
         from .config import LLMConfig
-        llm_config = LLMConfig(CONFIG_DIR / "config")
-        if llm_config.need_config():
+
+        cfg_dir = Path(settings.get('config_dir') or CONFIG_DIR)
+        llm_config = LLMConfig(cfg_dir / "config")
+        # ACP has no interactive terminal: never run the wizard there, just load
+        # whatever llm.json provides (an empty config surfaces "No LLM client").
+        if command != 'acp' and llm_config.need_config():
             settings['llm_need_config'] = True
             if not settings.gui:
                 from .aipy.wizard import config_llm
